@@ -699,7 +699,7 @@ const CamssSensorMode *CamssCameraData::sensorModeFor(const Size &output,
 	if (std::none_of(candidates.begin(), candidates.end(),
 			 [&](const CamssSensorMode *m) { return fastEnough(*m); })) {
 		for (const CamssSensorMode &mode : sensorModes_) {
-			if (covers(mode) && (none || fastEnough(mode)))
+			if (covers(mode) && (none || !aspectMatches(mode)))
 				candidates.push_back(&mode);
 		}
 	}
