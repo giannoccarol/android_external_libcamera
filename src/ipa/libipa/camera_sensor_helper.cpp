@@ -553,6 +553,18 @@ public:
 };
 REGISTER_CAMERA_SENSOR_HELPER("imx219", CameraSensorHelperImx219)
 
+class CameraSensorHelperImx230 : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperImx230()
+	{
+		/* 64 at 10 bits, measured on the Lumia 950 XL */
+		blackLevel_ = 4096;
+		gain_ = AnalogueGainLinear{ 0, 512, -1, 512 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("imx230", CameraSensorHelperImx230)
+
 class CameraSensorHelperImx258 : public CameraSensorHelper
 {
 public:
@@ -946,6 +958,18 @@ public:
 	}
 };
 REGISTER_CAMERA_SENSOR_HELPER("vd56g3", CameraSensorHelperVd56g3)
+
+class CameraSensorHelperVs6955 : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperVs6955()
+	{
+		/* 64 at 10 bits, measured on the Lumia 950 XL */
+		blackLevel_ = 4096;
+		gain_ = AnalogueGainLinear{ 0, 512, -1, 512 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("vs6955", CameraSensorHelperVs6955)
 
 } /* namespace */
 
