@@ -1648,7 +1648,8 @@ int CameraCapabilities::initializeStaticMetadata()
 			      std::make_pair(min, max)) == fpsRanges.end())
 			fpsRanges.emplace_back(min, max);
 	};
-	for (int32_t fps : { 24, 30, 60 }) {
+	/* 30 first: camera apps take the first fixed rate as the default */
+	for (int32_t fps : { 30, 24, 60 }) {
 		bool reached = std::any_of(videoFps.begin(), videoFps.end(),
 					   [&](const auto &v) {
 						   return v.first.height >= 720 &&
