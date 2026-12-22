@@ -5,6 +5,9 @@
 
 #pragma once
 
+#include <optional>
+#include <vector>
+
 #include <libipa/awb.h>
 #include <libipa/fixedpoint.h>
 
@@ -32,6 +35,35 @@ public:
 		     ControlList &metadata) override;
 
 private:
+	/* The R/G and B/G ratios of a colour in the statistics */
+	struct Ratios {
+		double r;
+		double b;
+	};
+
+	/* White at a colour temperature, and the limits of what may be a grey */
+	struct White {
+		double ct;
+		Ratios curve;
+		Ratios high;
+		Ratios low;
+	};
+
+	struct Estimate {
+		Ratios white;
+		double ct;
+	};
+
+	int parseWhites(const ValueNode &tuningData);
+	bool isGrey(const Ratios &colour) const;
+	Estimate nearestWhite(const Ratios &colour) const;
+	std::optional<Estimate> findWhite(const IPAContext &context,
+					  const Vfe46Stats &stats) const;
+
+	std::vector<White> whites_;
+	/* Whether the gains come from a picture, since the start */
+	bool measured_ = false;
+
 	/* WB gains are Q7 in the demosaic block (9 bits) */
 	AwbAlgorithm<UQ<2, 7>> awbAlgo_;
 	/* Most digital gain applied through the WB gains (tuning) */

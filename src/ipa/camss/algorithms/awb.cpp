@@ -2,8 +2,9 @@
 /*
  * Qualcomm VFE 4.6 auto white balance
  *
- * Grey world over the Bayer grid regions that are neither dark nor clipped,
- * on the colour temperature curve of the tuning data. The gains go to the
+ * Grey world over the Bayer grid regions that are neither dark nor clipped
+ * and, when the tuning data has the colours of white of the sensor, that may
+ * be grey under one of the lights they cover. The gains go to the
  * demosaic block (which uses them for its interpolation classifier) and to
  * the white balance block, as the stock camera does.
  */
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include <libcamera/base/log.h>
 
@@ -33,6 +35,11 @@ static constexpr uint32_t kDemosaicWbInvGain = 0x5e4;
 /* White balance block: G, B in the first word, R in the second, Q7 12 bits */
 static constexpr uint32_t kWbGain0 = 0x63c;
 static constexpr uint32_t kWbGain1 = 0x640;
+
+/* Share of each new measure in the gains */
+static constexpr double kSpeed = 0.2;
+/* The picture must be grey by one part in as many to go by its greys */
+static constexpr unsigned int kMinGreyShare = 50;
 
 namespace {
 
@@ -82,12 +89,156 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
 {
 	maxDigitalGain_ = tuningData["maxDigitalGain"].get<double>().value_or(1.0);
 
+	int ret = parseWhites(tuningData);
+	if (ret)
+		return ret;
+
 	return awbAlgo_.init(tuningData, context.ctrlMap);
+}
+
+/*
+ * Tuning data:
+ *
+ * whites:
+ *   - ct: 2833
+ *     ratios: [ 0.8047, 0.4023, 0.8359, 0.4492, 0.7539, 0.3203 ]
+ *   ...
+ *
+ * by growing colour temperature: the R/G and B/G ratios of white, then those
+ * of the limits of the greys on the side of magenta and on that of green.
+ * Without the list the average of the picture is taken for grey.
+ */
+int Awb::parseWhites(const ValueNode &tuningData)
+{
+	for (const auto &node : tuningData["whites"].asList()) {
+		double ct = node["ct"].get<double>(0.0);
+		auto v = node["ratios"].get<std::vector<double>>();
+
+		if (!v || v->size() != 6 || ct <= 0.0 ||
+		    *std::min_element(v->begin(), v->end()) <= 0.0 ||
+		    (!whites_.empty() && ct <= whites_.back().ct)) {
+			LOG(CamssAwb, Error) << "Invalid white at " << ct << " K";
+			return -EINVAL;
+		}
+
+		whites_.push_back({ ct, { (*v)[0], (*v)[1] }, { (*v)[2], (*v)[3] },
+				    { (*v)[4], (*v)[5] } });
+	}
+
+	if (whites_.size() == 1)
+		return -EINVAL;
+
+	return 0;
+}
+
+/* Whether a colour is between the two limits */
+bool Awb::isGrey(const Ratios &c) const
+{
+	auto side = [&c](const Ratios &a, const Ratios &b) {
+		return (b.r - a.r) * (c.b - a.b) - (b.b - a.b) * (c.r - a.r);
+	};
+
+	for (unsigned int i = 1; i < whites_.size(); i++) {
+		const White &a = whites_[i - 1];
+		const White &b = whites_[i];
+		const double s[] = {
+			side(a.low, b.low), side(b.low, b.high),
+			side(b.high, a.high), side(a.high, a.low),
+		};
+
+		if (std::all_of(std::begin(s), std::end(s), [](double v) { return v >= 0; }) ||
+		    std::all_of(std::begin(s), std::end(s), [](double v) { return v <= 0; }))
+			return true;
+	}
+
+	return false;
+}
+
+/* The point of the curve nearest to a colour, on a logarithmic scale */
+Awb::Estimate Awb::nearestWhite(const Ratios &c) const
+{
+	const double x = std::log(c.r), y = std::log(c.b);
+	double best = std::numeric_limits<double>::max();
+	Estimate estimate = {};
+
+	for (unsigned int i = 1; i < whites_.size(); i++) {
+		const White &a = whites_[i - 1];
+		const White &b = whites_[i];
+		const double ax = std::log(a.curve.r), ay = std::log(a.curve.b);
+		const double dx = std::log(b.curve.r) - ax, dy = std::log(b.curve.b) - ay;
+		const double t = std::clamp(((x - ax) * dx + (y - ay) * dy) /
+					    std::max(dx * dx + dy * dy, 1e-12), 0.0, 1.0);
+		const double ex = x - ax - t * dx, ey = y - ay - t * dy;
+		const double distance = ex * ex + ey * ey;
+
+		if (distance < best) {
+			best = distance;
+			estimate.white = { std::exp(ax + t * dx), std::exp(ay + t * dy) };
+			/* Even steps of reciprocal temperature are even in colour */
+			estimate.ct = 1.0 / ((1.0 - t) / a.ct + t / b.ct);
+		}
+	}
+
+	return estimate;
+}
+
+/*
+ * The average of the regions that may be grey under some light. A coloured
+ * wall or a lawn is not mistaken for a coloured light, as the average of the
+ * whole picture would.
+ */
+std::optional<Awb::Estimate> Awb::findWhite(const IPAContext &context,
+					    const Vfe46Stats &stats) const
+{
+	std::span<const Vfe46BgRegion> bg = stats.get<Vfe46BgRegion>(CAMSS_VFE46_STATS_BG);
+	const size_t num = std::min<size_t>(context.configuration.bg.hNum *
+					    context.configuration.bg.vNum, bg.size());
+	double r = 0, g = 0, b = 0, allR = 0, allG = 0, allB = 0;
+	unsigned int used = 0, greys = 0;
+
+	for (const Vfe46BgRegion &reg : bg.first(num)) {
+		if (!reg.rCount || !reg.bCount || !reg.grCount || !reg.gbCount)
+			continue;
+
+		const double rm = static_cast<double>(reg.rSum) / reg.rCount;
+		const double bm = static_cast<double>(reg.bSum) / reg.bCount;
+		const double gm = (static_cast<double>(reg.grSum) / reg.grCount +
+				   static_cast<double>(reg.gbSum) / reg.gbCount) / 2;
+
+		/* Clipped or too dark to tell its colour */
+		if (std::max({ rm, gm, bm }) > 0.9 * kBgMaxValue ||
+		    std::min({ rm, gm, bm }) < 0.002 * kBgMaxValue)
+			continue;
+
+		used++;
+		allR += rm;
+		allG += gm;
+		allB += bm;
+
+		if (isGrey({ rm / gm, bm / gm })) {
+			greys++;
+			r += rm;
+			g += gm;
+			b += bm;
+		}
+	}
+
+	if (!used)
+		return std::nullopt;
+
+	/* Nothing grey: the light the colours are nearest to, on the average */
+	if (greys * kMinGreyShare < used)
+		return nearestWhite({ allR / allG, allB / allG });
+
+	const Ratios white = { r / g, b / g };
+	return Estimate{ white, nearestWhite(white).ct };
 }
 
 int Awb::configure(IPAContext &context,
 		   [[maybe_unused]] const IPACameraSensorInfo &configInfo)
 {
+	measured_ = false;
+
 	return awbAlgo_.configure(context.activeState.awb);
 }
 
@@ -102,6 +253,15 @@ void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		  IPAFrameContext &frameContext, Vfe46Params *params)
 {
 	awbAlgo_.prepare(context.activeState.awb, frameContext.awb);
+
+	/*
+	 * A gain below one would leave the clipped highlights coloured: raise
+	 * all of them. The AGC takes the change into account.
+	 */
+	auto &gains = frameContext.awb.gains;
+	const double low = std::min({ gains.r(), gains.g(), gains.b() });
+	if (low > 0.0 && low < 1.0)
+		gains = gains / low;
 
 	double r = frameContext.awb.gains.r() / frameContext.awb.gains.g();
 	double b = frameContext.awb.gains.b() / frameContext.awb.gains.g();
@@ -127,6 +287,8 @@ void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		/* AE lock: manual values that are the locked auto ones */
 		d = std::clamp(hold.digital, 1.0, maxDigitalGain_);
 
+	d *= frameContext.awb.gains.g();
+
 	params->write(kWbGain0, q7(b * d, 12) << 16 | q7(d, 12));
 	params->write(kWbGain1, q7(r * d, 12));
 }
@@ -140,9 +302,41 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	if (stats && stats->valid(CAMSS_VFE46_STATS_BG))
 		means = bgMeans(context, *stats, true).rgb;
 
+	auto &state = context.activeState.awb;
+	const RGB<double> previous = state.automatic.gains;
+	const double previousCt = state.automatic.colourTemperature;
+
 	CamssAwbStats awbStats(means);
-	awbAlgo_.process(context.activeState.awb, frameContext.awb, awbStats,
-			 kDefaultLux, metadata);
+	awbAlgo_.process(state, frameContext.awb, awbStats, kDefaultLux, metadata);
+
+	if (whites_.empty() || !awbStats.valid())
+		return;
+
+	/* In place of the grey world's result, and with gains under one too */
+	state.automatic.gains = previous;
+	state.automatic.colourTemperature = previousCt;
+
+	const auto estimate = findWhite(context, *stats);
+	if (estimate) {
+		const RGB<double> target({ 1.0 / estimate->white.r, 1.0,
+					   1.0 / estimate->white.b });
+		/* Go straight to the first one, then follow slowly */
+		const double speed = measured_ ? kSpeed : 1.0;
+
+		state.automatic.gains = target * speed + previous * (1.0 - speed);
+		state.automatic.colourTemperature =
+			1.0 / (speed / estimate->ct + (1.0 - speed) / previousCt);
+		measured_ = true;
+	}
+
+	/* The gains may have been raised together */
+	const RGB<double> &gains = frameContext.awb.gains;
+	metadata.set(controls::ColourGains,
+		     { static_cast<float>(gains.r() / gains.g()),
+		       static_cast<float>(gains.b() / gains.g()) });
+
+	LOG(CamssAwb, Debug) << "Gains " << state.automatic.gains << ", "
+			     << state.automatic.colourTemperature << " K";
 }
 
 REGISTER_IPA_ALGORITHM(Awb, "Awb")
