@@ -248,6 +248,7 @@ public:
 					     int64_t minFrameDuration) const;
 	int applySensorMode(const CamssSensorMode &mode);
 	Size maxOutputSize() const;
+	unsigned int linePadding() const;
 
 	bool hasView() const { return paths_[kPathView].video != nullptr; }
 	CamssPath *pathOf(const Stream *stream);
@@ -770,8 +771,18 @@ int CamssCameraData::applySensorMode(const CamssSensorMode &mode)
 
 Size CamssCameraData::maxOutputSize() const
 {
-	return sensor_->resolution().alignedDownTo(kCamssWidthAlign,
-						   kCamssHeightAlign);
+	Size size = sensor_->resolution();
+	size.width -= linePadding();
+	return size.alignedDownTo(kCamssWidthAlign, kCamssHeightAlign);
+}
+
+/*
+ * Pixels at the end of every sensor line that are not part of the picture:
+ * the VS6955 adds eight, whatever the mode.
+ */
+unsigned int CamssCameraData::linePadding() const
+{
+	return sensor_->model() == "vs6955" ? 8 : 0;
 }
 
 CamssPath *CamssCameraData::pathOf(const Stream *stream)
@@ -856,6 +867,8 @@ int CamssCameraData::configurePath(CamssPath &path, const StreamConfiguration &c
 	const std::string &name = path.subdev->entity()->name();
 	const Size output = cfg.size;
 	const Size sensorSize = input.size;
+	/* The part of the frame that is picture, from the left */
+	const Size picture{ sensorSize.width - linePadding(), sensorSize.height };
 	int ret;
 
 	V4L2SubdeviceFormat format = input;
@@ -870,20 +883,27 @@ int CamssCameraData::configurePath(CamssPath &path, const StreamConfiguration &c
 	}
 
 	Size scaled;
-	if (static_cast<uint64_t>(sensorSize.width) * output.height >=
-	    static_cast<uint64_t>(output.width) * sensorSize.height) {
+	if (static_cast<uint64_t>(picture.width) * output.height >=
+	    static_cast<uint64_t>(output.width) * picture.height) {
 		scaled.height = output.height;
 		scaled.width = divRoundUp(static_cast<uint64_t>(sensorSize.width) * output.height,
 					  sensorSize.height);
 	} else {
-		scaled.width = output.width;
+		scaled.width = divRoundUp(static_cast<uint64_t>(sensorSize.width) * output.width,
+					  picture.width);
 		scaled.height = divRoundUp(static_cast<uint64_t>(sensorSize.height) * output.width,
-					   sensorSize.width);
+					   picture.width);
 	}
 	scaled.expandTo({ divRoundUp(sensorSize.width, kCamssScalerRatioMax),
 			  divRoundUp(sensorSize.height, kCamssScalerRatioMax) });
 	scaled = scaled.alignedUpTo(2, 2).boundedTo(sensorSize);
 	scaled.width &= ~1U;
+
+	auto pictureOf = [&](unsigned int width) -> unsigned int {
+		return static_cast<uint64_t>(width) * picture.width / sensorSize.width;
+	};
+	while (pictureOf(scaled.width) < output.width && scaled.width < sensorSize.width)
+		scaled.width += 2;
 
 	Rectangle composeRect{ 0, 0, scaled };
 	ret = path.subdev->setSelection(kSinkPad, V4L2_SEL_TGT_COMPOSE, &composeRect);
@@ -896,13 +916,14 @@ int CamssCameraData::configurePath(CamssPath &path, const StreamConfiguration &c
 		return -EINVAL;
 	}
 
-	if (scaled.width < output.width || scaled.height < output.height) {
+	const unsigned int scaledPicture = pictureOf(scaled.width);
+	if (scaledPicture < output.width || scaled.height < output.height) {
 		LOG(Camss, Error) << name << " scaler output " << scaled
 				  << " does not cover " << output;
 		return -EINVAL;
 	}
 
-	Rectangle outputCrop{ static_cast<int>((scaled.width - output.width) / 2),
+	Rectangle outputCrop{ static_cast<int>((scaledPicture - output.width) / 2),
 			      static_cast<int>((scaled.height - output.height) / 2),
 			      output };
 	Rectangle cropRect = outputCrop;
