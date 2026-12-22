@@ -617,7 +617,8 @@ void CamssCameraData::probeSensorModes()
  * The sensor mode for the size the streams need and the shortest frame
  * duration wanted. 4:3 (and narrower) outputs take the full array when it is
  * fast enough. Wider ones take a mode of about the same aspect ratio that
- * covers them, failing that any mode that covers them.
+ * covers them, failing that, or when it is too slow, any mode that covers
+ * them.
  *
  * Among the modes fast enough, the one that reads the largest area of the
  * array keeps the field of view (720p comes from the binned 1080p mode, not
@@ -690,9 +691,15 @@ const CamssSensorMode *CamssCameraData::sensorModeFor(const Size &output,
 		}
 	}
 
-	if (candidates.empty()) {
+	/*
+	 * No mode of that aspect ratio, or none fast enough: a taller one is
+	 * cropped to the shape of the output.
+	 */
+	const bool none = candidates.empty();
+	if (std::none_of(candidates.begin(), candidates.end(),
+			 [&](const CamssSensorMode *m) { return fastEnough(*m); })) {
 		for (const CamssSensorMode &mode : sensorModes_) {
-			if (covers(mode))
+			if (covers(mode) && (none || fastEnough(mode)))
 				candidates.push_back(&mode);
 		}
 	}
