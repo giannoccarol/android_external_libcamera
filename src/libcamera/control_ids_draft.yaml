@@ -294,4 +294,51 @@ controls:
         Currently identical to ANDROID_STATISTICS_FACE_IDS.
       size: [n]
 
+  - StillCapture:
+      type: bool
+      direction: in
+      description: |
+        Whether the request takes a picture, as opposed to the frames of a
+        viewfinder or of a video.
+
+        The images of a request that takes a picture with an exposure of its
+        own are captured with exactly that exposure, even if the pipeline has
+        to wait for the sensor. The frames of a viewfinder are not worth the
+        wait: a new exposure shows a few of them later.
+
+  - AeWindows:
+      type: Rectangle
+      direction: in
+      description: |
+        The parts of the picture the automatic exposure goes by, in the
+        coordinates of the AfWindows control. Without them, or with an empty
+        one, it goes by the whole picture.
+      size: [n]
+
+  - LensShadingMap:
+      type: float
+      direction: out
+      description: |
+        The gains that compensate for the falloff of the lens, on a grid of 17
+        columns and 13 rows over the frame of the sensor. The values are
+        ordered by rows, with those of the red pixels, the green ones of the
+        even rows, the green ones of the odd rows and the blue ones for each
+        node.
+
+        Currently identical to ANDROID_STATISTICS_LENS_SHADING_MAP.
+      size: [n]
+
+  - ToneCurve:
+      type: float
+      direction: in
+      description: |
+        The curve that turns linear light into the values of the image, both
+        from 0.0 to 1.0. It has the outputs for a number of evenly spaced
+        inputs, the first one for black and the last one for the brightest
+        light, for the red pixels, then for the green and for the blue ones.
+
+        An empty array asks for the curve of the camera, which is the default
+        value of the control.
+      size: [n]
+
 ...
