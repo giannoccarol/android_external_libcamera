@@ -287,6 +287,7 @@ void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		/* AE lock: manual values that are the locked auto ones */
 		d = std::clamp(hold.digital, 1.0, maxDigitalGain_);
 
+	frameContext.digitalGain = d;
 	d *= frameContext.awb.gains.g();
 
 	params->write(kWbGain0, q7(b * d, 12) << 16 | q7(d, 12));
@@ -298,6 +299,11 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		  ControlList &metadata)
 {
 	RGB<double> means({ 0.0, 0.0, 0.0 });
+
+	/* The CPP filters noise by the total gain, and Android reports it */
+	if (frameContext.digitalGain > 0.0)
+		metadata.set(controls::DigitalGain,
+			     static_cast<float>(frameContext.digitalGain));
 
 	if (stats && stats->valid(CAMSS_VFE46_STATS_BG))
 		means = bgMeans(context, *stats, true).rgb;

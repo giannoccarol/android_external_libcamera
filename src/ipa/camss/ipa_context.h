@@ -90,6 +90,9 @@ struct IPAFrameContext : public FrameContext {
 		double gain;
 	} sensor;
 
+	/* Gain applied after the sensor, through the white balance gains */
+	double digitalGain;
+
 	awb::FrameContext awb;
 	ccm::FrameContext ccm;
 

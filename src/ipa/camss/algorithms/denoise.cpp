@@ -5,6 +5,7 @@
 
 #include "denoise.h"
 
+#include <algorithm>
 #include <string.h>
 
 #include <libcamera/base/file.h>
@@ -184,9 +185,13 @@ void Denoise::prepare(IPAContext &context,
 	 * The gain the sensor is being given: the newest automatic result, as
 	 * sent with the controls, or the manual value of this frame.
 	 */
-	const double gain = frameContext.agc.autoGainEnabled
-			  ? context.activeState.agc.automatic.gain
-			  : frameContext.agc.gain;
+	double gain = frameContext.agc.autoGainEnabled
+		    ? context.activeState.agc.automatic.gain
+		    : frameContext.agc.gain;
+
+	/* The digital gain raises the noise as much: Awb has set it by now */
+	gain *= std::max(1.0, frameContext.digitalGain);
+
 	unsigned int idx = selectRegion(gain);
 
 	/*
