@@ -7,11 +7,12 @@
  * records: register runs, masked register writes and DMI (block memory)
  * table uploads, confined to the ISP block windows. Records queued before
  * streaming starts form the initial state; records queued while streaming
- * are applied as they arrive and latched at the next frame boundary.
+ * are applied as they arrive, or in the frame before the image they name, and
+ * latched at the next frame boundary.
  */
 
-#ifndef _LINUX_QCOM_CAMSS_VFE46_H
-#define _LINUX_QCOM_CAMSS_VFE46_H
+#ifndef _UAPI_LINUX_QCOM_CAMSS_VFE46_H
+#define _UAPI_LINUX_QCOM_CAMSS_VFE46_H
 
 #include <linux/types.h>
 
@@ -23,6 +24,18 @@
 #define CAMSS_VFE46_REC_MASK		1	/* count = 2: mask, value at off */
 #define CAMSS_VFE46_REC_DMI32		3	/* count words to DMI bank off */
 #define CAMSS_VFE46_REC_DMI64		4	/* count words (lo, hi pairs) to DMI bank off */
+#define CAMSS_VFE46_REC_IMAGE		5	/* count = 2: output, number of the image */
+#define CAMSS_VFE46_REC_ZOOM		6	/* count = 5: output, width, height, left, top */
+
+/*
+ * Outputs of the PIX line. CAMSS_VFE46_REC_IMAGE counts the images of each
+ * from 1, in the order their buffers are queued. CAMSS_VFE46_REC_ZOOM scales
+ * the frame to width by height for one of them and takes its image, whose
+ * size stays the one of the format, from left and top on.
+ */
+#define CAMSS_VFE46_OUTPUT_ENC		0
+#define CAMSS_VFE46_OUTPUT_VIEW		1
+#define CAMSS_VFE46_OUTPUT_NUM		2
 
 /**
  * struct camss_vfe46_record - one ISP programming record
@@ -87,4 +100,4 @@ struct camss_vfe46_stats {
 	__u32 size[CAMSS_VFE46_STATS_NUM];
 };
 
-#endif /* _LINUX_QCOM_CAMSS_VFE46_H */
+#endif /* _UAPI_LINUX_QCOM_CAMSS_VFE46_H */

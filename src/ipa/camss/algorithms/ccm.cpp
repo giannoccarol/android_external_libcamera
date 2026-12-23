@@ -34,16 +34,26 @@ int Ccm::configure(IPAContext &context,
 		   [[maybe_unused]] const IPACameraSensorInfo &configInfo)
 {
 	lastCt_ = context.activeState.awb.automatic.colourTemperature;
+	held_ = false;
 	return ccmAlgo_.configure(context.activeState.ccm, lastCt_);
 }
 
 void Ccm::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		       IPAFrameContext &frameContext, const ControlList &controls)
 {
-	if (frameContext.awb.autoEnabled)
-		return;
+	auto &state = context.activeState.ccm;
 
-	ccmAlgo_.queueRequest(context.activeState.ccm, frameContext.ccm, controls);
+	if (frameContext.awb.autoEnabled) {
+		held_ = false;
+		return;
+	}
+
+	/* White balance on hold: so is the matrix that goes with it */
+	if (!held_)
+		state.manual = state.automatic;
+	held_ = true;
+
+	ccmAlgo_.queueRequest(state, frameContext.ccm, controls);
 }
 
 void Ccm::setParameters(Vfe46Params *params, const IPAFrameContext &frameContext)

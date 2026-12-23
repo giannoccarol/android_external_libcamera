@@ -37,6 +37,8 @@ private:
 	/* 12-bit signed Q7 coefficients */
 	CcmAlgorithm<Q<5, 7>> ccmAlgo_;
 	unsigned int lastCt_ = 0;
+	/* Automatic white balance is off since an earlier request */
+	bool held_ = false;
 };
 
 } /* namespace ipa::camss::algorithms */

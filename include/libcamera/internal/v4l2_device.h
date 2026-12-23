@@ -49,6 +49,7 @@ public:
 	bool supportsFrameStartEvent();
 	int setFrameStartEnabled(bool enable);
 	Signal<uint32_t> frameStart;
+	uint64_t frameStartTime() const { return frameStartTime_; }
 
 	void updateControlInfo();
 
@@ -91,6 +92,7 @@ private:
 
 	std::unique_ptr<EventNotifier> fdEventNotifier_;
 	bool frameStartEnabled_;
+	uint64_t frameStartTime_ = 0;
 };
 
 } /* namespace libcamera */

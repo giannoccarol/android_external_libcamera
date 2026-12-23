@@ -21,9 +21,16 @@ public:
 	int init(IPAContext &context, const ValueNode &tuningData) override;
 	int configure(IPAContext &context,
 		      const IPACameraSensorInfo &configInfo) override;
+	void queueRequest(IPAContext &context, const uint32_t frame,
+			  IPAFrameContext &frameContext,
+			  const ControlList &controls) override;
 	void prepare(IPAContext &context, const uint32_t frame,
 		     IPAFrameContext &frameContext,
 		     Vfe46Params *params) override;
+	void process(IPAContext &context, const uint32_t frame,
+		     IPAFrameContext &frameContext,
+		     const Vfe46Stats *stats,
+		     ControlList &metadata) override;
 
 private:
 	static constexpr unsigned int kColumns = 17;
@@ -44,6 +51,11 @@ private:
 	/* As calibrated, over the whole picture, and over the current mode */
 	std::vector<Set> sets_;
 	std::vector<Set> modeSets_;
+	/* Whether to correct the falloff at all, and whether that is new */
+	bool enabled_ = true;
+	bool changed_ = false;
+	/* The gains in use, node by node, as the metadata has them */
+	std::vector<float> map_;
 	uint32_t lastFrame_ = 0;
 };
 

@@ -108,6 +108,9 @@ int Af::configure(IPAContext &context,
 		lensMax_ = it->second.max().get<int32_t>();
 	}
 	analogCrop_ = context.configuration.sensor.analogCrop;
+	/* The windows are given in the active area of the sensor */
+	analogCrop_.x -= context.sensorInfo.activeArea.x;
+	analogCrop_.y -= context.sensorInfo.activeArea.y;
 	inputSize_ = context.configuration.sensor.outputSize;
 
 	if (!enabled_) {

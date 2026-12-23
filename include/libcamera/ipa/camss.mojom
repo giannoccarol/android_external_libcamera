@@ -48,8 +48,14 @@ interface IPACamssInterface {
 };
 
 interface IPACamssEventInterface {
-	paramsComputed(uint32 frame, uint32 bytesused);
+	/*
+	 * With the exposure, the gain and the frame length the request asks for
+	 * (manual), or else those automatic exposure has got to
+	 */
+	paramsComputed(uint32 frame, uint32 bytesused, bool manual,
+		       libcamera.ControlList sensorControls);
 	metadataReady(uint32 frame, libcamera.ControlList metadata);
+	/* No sensor controls for a frame with an exposure of its own */
 	setSensorControls(uint32 frame, libcamera.ControlList sensorControls,
 			  libcamera.ControlList lensControls);
 };

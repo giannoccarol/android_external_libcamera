@@ -526,6 +526,16 @@ int V4L2Device::setFrameStartEnabled(bool enable)
  */
 
 /**
+ * \fn V4L2Device::frameStartTime()
+ * \brief Time of the frame start event last signalled
+ *
+ * An event may be handled some time after the frame has started. Handlers of
+ * the frameStart signal can tell from this how long ago it was.
+ *
+ * \return The timestamp of the event, in nanoseconds of the monotonic clock
+ */
+
+/**
  * \brief Perform an IOCTL system call on the device node
  * \param[in] request The IOCTL request code
  * \param[in] argp A pointer to the IOCTL argument
@@ -868,6 +878,8 @@ void V4L2Device::eventAvailable()
 		return;
 	}
 
+	frameStartTime_ = event.timestamp.tv_sec * 1000000000ULL +
+			  event.timestamp.tv_nsec;
 	frameStart.emit(event.u.frame_sync.frame_sequence);
 }
 

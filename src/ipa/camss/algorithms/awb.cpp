@@ -245,8 +245,24 @@ int Awb::configure(IPAContext &context,
 void Awb::queueRequest(IPAContext &context, const uint32_t frame,
 		       IPAFrameContext &frameContext, const ControlList &controls)
 {
-	awbAlgo_.queueRequest(context.activeState.awb, frame, frameContext.awb,
-			      controls);
+	auto &state = context.activeState.awb;
+	const auto &enable = controls.get(controls::AwbEnable);
+	const auto &colourGains = controls.get(controls::ColourGains);
+
+	/* Turned off with nothing in its place: hold what it has got to */
+	if (state.autoEnabled && enable && !*enable && !colourGains &&
+	    !controls.contains(controls::ColourTemperature.id()))
+		state.manual = state.automatic;
+
+	awbAlgo_.queueRequest(state, frame, frameContext.awb, controls);
+
+	/* The falloff of the lens depends on the light the gains are for */
+	if (!frameContext.awb.autoEnabled && colourGains && !whites_.empty() &&
+	    (*colourGains)[0] > 0.0f && (*colourGains)[1] > 0.0f) {
+		state.manual.colourTemperature =
+			nearestWhite({ 1.0 / (*colourGains)[0], 1.0 / (*colourGains)[1] }).ct;
+		frameContext.awb.colourTemperature = state.manual.colourTemperature;
+	}
 }
 
 void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
@@ -275,17 +291,13 @@ void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	 * goes through the white balance gains, which follow the statistics
 	 * the AGC measures.
 	 */
-	const auto &agc = context.activeState.agc;
+	const auto &automatic = context.activeState.agc.automatic;
 	double d = 1.0;
-	if (agc.autoExposureEnabled && agc.autoGainEnabled)
-		d = std::clamp(agc.automatic.digitalGain * agc.automatic.quantizationGain,
+	if (frameContext.agc.autoExposureEnabled && frameContext.agc.autoGainEnabled)
+		d = std::clamp(automatic.digitalGain * automatic.quantizationGain,
 			       1.0, maxDigitalGain_);
-	else if (const auto &hold = context.activeState.agcHold;
-		 hold.valid && hold.light > 0.0 &&
-		 std::abs(std::log(agc.manual.exposure * agc.manual.gain /
-				   hold.light)) < 0.15)
-		/* AE lock: manual values that are the locked auto ones */
-		d = std::clamp(hold.digital, 1.0, maxDigitalGain_);
+	else if (frameContext.locked)
+		d = std::clamp(context.activeState.agcHold.digital, 1.0, maxDigitalGain_);
 
 	frameContext.digitalGain = d;
 	d *= frameContext.awb.gains.g();
@@ -315,6 +327,12 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	CamssAwbStats awbStats(means);
 	awbAlgo_.process(state, frameContext.awb, awbStats, kDefaultLux, metadata);
 
+	/* In the dark too, and as they may have been raised together */
+	const RGB<double> &gains = frameContext.awb.gains;
+	metadata.set(controls::ColourGains,
+		     { static_cast<float>(gains.r() / gains.g()),
+		       static_cast<float>(gains.b() / gains.g()) });
+
 	if (whites_.empty() || !awbStats.valid())
 		return;
 
@@ -334,12 +352,6 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 			1.0 / (speed / estimate->ct + (1.0 - speed) / previousCt);
 		measured_ = true;
 	}
-
-	/* The gains may have been raised together */
-	const RGB<double> &gains = frameContext.awb.gains;
-	metadata.set(controls::ColourGains,
-		     { static_cast<float>(gains.r() / gains.g()),
-		       static_cast<float>(gains.b() / gains.g()) });
 
 	LOG(CamssAwb, Debug) << "Gains " << state.automatic.gains << ", "
 			     << state.automatic.colourTemperature << " K";

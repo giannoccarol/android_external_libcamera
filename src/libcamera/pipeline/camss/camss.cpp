@@ -14,10 +14,14 @@
 #include <array>
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -34,6 +38,9 @@
 #include <linux/qcom-cpp.h>
 #include <linux/v4l2-controls.h>
 #include <linux/videodev2.h>
+
+#include <libyuv/scale.h>
+#include <libyuv/scale_uv.h>
 
 #include <libcamera/base/file.h>
 #include <libcamera/base/log.h>
@@ -56,8 +63,8 @@
 #include "libcamera/internal/camera_lens.h"
 #include "libcamera/internal/camera_sensor.h"
 #include "libcamera/internal/camera_sensor_properties.h"
-#include "libcamera/internal/delayed_controls.h"
 #include "libcamera/internal/device_enumerator.h"
+#include "libcamera/internal/dma_buf_allocator.h"
 #include "libcamera/internal/framebuffer.h"
 #include "libcamera/internal/media_device.h"
 #include "libcamera/internal/pipeline_handler.h"
@@ -66,8 +73,11 @@
 #include "libcamera/internal/v4l2_videodevice.h"
 
 #include "cpp_message.h"
+#include "sensor_exposure.h"
 
 namespace libcamera {
+
+using namespace std::chrono_literals;
 
 LOG_DEFINE_CATEGORY(Camss)
 
@@ -94,6 +104,8 @@ constexpr unsigned int kCamssCppBufferCount = 4;
  */
 constexpr unsigned int kCamssStreamBufferCount = 6;
 constexpr unsigned int kCamssMaxStreamBufferCount = 16;
+/* Raw frames are large (25 MB of the IMX230), and not in every request */
+constexpr unsigned int kCamssRawBufferCount = 4;
 
 constexpr Size kCamssMinSize = { 160, 120 };
 
@@ -103,6 +115,27 @@ constexpr unsigned int kCamssHeightAlign = 2;
 
 /* NV12 line stride, as Android's gralloc (minigbm msm) lays out NV12 */
 constexpr unsigned int kCamssStrideAlign = 128;
+
+/* Largest digital zoom */
+constexpr unsigned int kCamssMaxZoom = 4;
+
+/*
+ * Frame starts the raw node keeps running for without buffers. Stopping it
+ * takes two frames, which nothing should be waiting for.
+ */
+constexpr unsigned int kCamssRawIdleFrames = 10;
+
+/*
+ * Images and statistics whose ends are less than this apart, in nanoseconds,
+ * are of the same frame: less than half of one at 120 fps.
+ */
+constexpr uint64_t kCamssSameFrame = 4000000;
+
+/* Statistics kept for images that are late, before they are given up */
+constexpr unsigned int kCamssStatsKept = 4;
+
+/* Where the IPA expects a buffer of statistics, for a frame without any */
+constexpr uint32_t kCamssNoStats = std::numeric_limits<uint32_t>::max();
 
 /* Largest downscale of the PIX scaler, per direction */
 constexpr unsigned int kCamssScalerRatioMax = 16;
@@ -137,11 +170,13 @@ unsigned int vfeForCsiphy(unsigned int csiphy)
 
 } /* namespace */
 
-/* Output paths of the PIX line */
+/* Output paths: two of the PIX line, then the raw frames of the sensor */
 enum CamssPathId : unsigned int {
 	kPathEnc = 0,
 	kPathView = 1,
-	kNumPaths = 2,
+	kNumPixPaths = 2,
+	kPathRaw = 2,
+	kNumPaths = 3,
 };
 
 struct CamssPath {
@@ -152,6 +187,11 @@ struct CamssPath {
 	Stream stream;
 	/* Part of the current configuration */
 	bool enabled = false;
+	/*
+	 * Configuration in use. The encoder path runs the PIX line even for a
+	 * session with only raw frames, which has no stream for it.
+	 */
+	StreamConfiguration config;
 
 	/*
 	 * Noise reduction in the CPP: the VFE writes internal buffers, the
@@ -164,6 +204,26 @@ struct CamssPath {
 	std::map<FrameBuffer *, FrameBuffer *> cppTargets;
 	/* request buffers waiting for an internal buffer */
 	std::queue<FrameBuffer *> cppPending;
+
+	/* Images handed over since the start, those still to come included */
+	uint32_t images = 0;
+
+	/*
+	 * Part of the sensor frame the output shows without a zoom, and the
+	 * scaler and crop in use.
+	 */
+	double viewX = 0, viewY = 0, viewWidth = 0, viewHeight = 0;
+	Size compose;
+	Rectangle crop;
+
+	/*
+	 * The scaler of the VFE only makes images smaller. For a zoom beyond
+	 * the pixels of the sensor the CPP filters into a buffer of ours, whose
+	 * middle is then enlarged into the one of the request.
+	 */
+	SharedFD scratchFd;
+	void *scratch = nullptr;
+	size_t scratchSize = 0;
 };
 
 /* Stock wavelet noise reduction words per gain, from the chromatix */
@@ -221,13 +281,41 @@ struct CamssSensorMode {
 	Rectangle analogCrop;
 };
 
+/* The statistics of a frame, and the time of its end */
+struct CamssFrameStats {
+	FrameBuffer *buffer;
+	uint32_t sequence;
+	uint64_t timestamp;
+	bool used;
+};
+
 struct CamssFrameInfo {
 	Request *request;
 	FrameBuffer *paramsBuffer;
-	FrameBuffer *statsBuffer;
 
 	bool paramsDone;
 	bool metadataDone;
+
+	/* The end of the frame of its images, once they are in */
+	uint64_t timestamp;
+	/* Given the statistics of that frame */
+	bool statsDone;
+
+	/* Bytes of parameters, once computed */
+	uint32_t paramsSize;
+	/*
+	 * The exposure the request asks for (manual), or the one automatic
+	 * exposure had got to. An exact one has to be in force for the images,
+	 * which are then in flight.
+	 */
+	ControlList sensorControls;
+	bool manual;
+	bool exact;
+	bool exactInFlight;
+
+	/* The middle of each image to enlarge, for the zooms that take it */
+	std::array<Rectangle, kNumPixPaths> enlarge;
+	bool denoise;
 };
 
 class CamssCameraData : public Camera::Private
@@ -251,9 +339,17 @@ public:
 	unsigned int linePadding() const;
 
 	bool hasView() const { return paths_[kPathView].video != nullptr; }
+	bool hasRaw() const { return paths_[kPathRaw].video != nullptr; }
 	CamssPath *pathOf(const Stream *stream);
+	PixelFormat rawFormat() const;
+	const CamssSensorMode *rawSensorMode() const;
+	Size rawSize() const;
 
-	int enableRoute(bool view);
+	void initRaw(MediaDevice *media);
+	int disableLinks(MediaPad *sink, const MediaLink *keep = nullptr);
+	int enableRoute(bool view, bool raw);
+	int configureRaw(const StreamConfiguration &cfg,
+			 const V4L2SubdeviceFormat &input);
 	int configurePath(CamssPath &path, const StreamConfiguration &cfg,
 			  const V4L2SubdeviceFormat &input, Rectangle *crop,
 			  Size *compose);
@@ -266,10 +362,22 @@ public:
 	void cancelPending();
 
 	void imageBufferReady(FrameBuffer *buffer);
+	void imagesDone(CamssFrameInfo &info);
 	void paramsBufferReady(FrameBuffer *buffer);
 	void statsBufferReady(FrameBuffer *buffer);
+	void matchStats();
+	void releaseStats(FrameBuffer *buffer);
 
-	void paramsComputed(unsigned int frame, uint32_t bytesused);
+	void frameStarted(uint32_t sequence);
+	void queueWaiting();
+	bool setExposure(CamssFrameInfo &info);
+	void queueFrame(CamssFrameInfo &info);
+	uint32_t completeParams(CamssFrameInfo &info);
+	void setZoom(const Rectangle &crop);
+	Rectangle zoomPath(CamssPath &path, const Rectangle &crop);
+
+	void paramsComputed(unsigned int frame, uint32_t bytesused, bool manual,
+			    const ControlList &sensorControls);
 	void metadataReady(unsigned int frame, const ControlList &metadata);
 	void setSensorControls(unsigned int frame, const ControlList &sensorControls,
 			       const ControlList &lensControls);
@@ -291,15 +399,47 @@ public:
 	/* csiphy -> csid -> ispif, disabled at probe */
 	std::vector<MediaLink *> route_;
 
+	/* The raw frames leave the csid through an ispif of their own */
+	std::unique_ptr<V4L2Subdevice> rawIspif_;
+	MediaLink *rawIspifLink_ = nullptr;
+
 	std::unique_ptr<ipa::camss::IPAProxyCamss> ipa_;
-	std::unique_ptr<DelayedControls> delayedCtrls_;
+
+	IPACameraSensorInfo sensorInfo_;
+	camss::SensorExposure exposure_;
+	/* The frame the sensor is sending */
+	uint32_t frame_ = 0;
+	/* Requests with their parameters, waiting for their turn */
+	std::deque<unsigned int> waiting_;
+	/* Requests whose images need the exposure to stay as it is */
+	unsigned int exactFrames_ = 0;
+	/* The last request had an exposure of its own, and the last that did */
+	bool manualExposure_ = false;
+	std::optional<unsigned int> lastManual_;
+	/* Where automatic exposure goes on from, after the exact ones */
+	std::optional<ControlList> resume_;
+
+	/* The part of the picture asked for, and what it takes of the CPU */
+	Rectangle zoom_;
+	std::array<Rectangle, kNumPixPaths> enlarge_;
+	bool denoise_ = true;
+
+	bool rawStreaming_ = false;
+	unsigned int rawQueued_ = 0;
+	unsigned int rawIdle_ = 0;
 
 	std::vector<std::unique_ptr<FrameBuffer>> paramsBuffers_;
 	std::vector<std::unique_ptr<FrameBuffer>> statsBuffers_;
-	/* CPU mappings of the statistics buffers, to read their frame number */
+	/* Where the CPU sees them: the image of the ones, the frame of the others */
+	std::map<const FrameBuffer *, MappedFrameBuffer> paramsMaps_;
 	std::map<const FrameBuffer *, MappedFrameBuffer> statsMaps_;
 	std::queue<FrameBuffer *> availableParamsBuffers_;
-	std::queue<FrameBuffer *> availableStatsBuffers_;
+	/* Statistics that wait for the images of their frame, in order */
+	std::list<CamssFrameStats> newStats_;
+	/* The IPA's, by request */
+	std::map<unsigned int, FrameBuffer *> ipaStats_;
+	/* The end of the newest frame that images have come from */
+	uint64_t newestImage_ = 0;
 	std::vector<IPABuffer> ipaBuffers_;
 
 	std::map<unsigned int, CamssFrameInfo> frameInfos_;
@@ -313,7 +453,12 @@ public:
 	int cppFd_ = -1;
 	CamssCppDenoise cppDenoise_;
 	double cppGain_ = 1.0;
-	int runCpp(CamssPath &path, FrameBuffer *in, FrameBuffer *out);
+	int runCpp(CamssPath &path, FrameBuffer *in, const SharedFD &out,
+		   uint32_t outOffset, bool denoise);
+	int filterImage(CamssPath &path, FrameBuffer *in, FrameBuffer *out,
+			const Rectangle &enlarge, bool denoise);
+	int allocateScratch(CamssPath &path);
+	void freeScratch(CamssPath &path);
 };
 
 class CamssCameraConfiguration : public CameraConfiguration
@@ -468,23 +613,14 @@ int CamssCameraData::init(MediaDevice *media, MediaEntity *sensor,
 
 	probeSensorModes();
 
-	const CameraSensorProperties::SensorDelays &delays = sensor_->sensorDelays();
-	std::unordered_map<uint32_t, DelayedControls::ControlParams> params = {
-		{ V4L2_CID_ANALOGUE_GAIN, { delays.gainDelay, false } },
-		{ V4L2_CID_EXPOSURE, { delays.exposureDelay, false } },
-	};
-	/* A new frame length bounds the exposure: write it first */
-	if (sensor_->controls().count(V4L2_CID_VBLANK))
-		params[V4L2_CID_VBLANK] = { delays.vblankDelay, true };
-	if (sensor_->controls().count(V4L2_CID_HBLANK))
-		params[V4L2_CID_HBLANK] = { delays.hblankDelay, false };
+	initRaw(media);
 
-	delayedCtrls_ = std::make_unique<DelayedControls>(sensor_->device(), params);
+	exposure_.init(sensor_->device(), sensor_->sensorDelays());
 
 	params_->bufferReady.connect(this, &CamssCameraData::paramsBufferReady);
 	stats_->bufferReady.connect(this, &CamssCameraData::statsBufferReady);
 	/* Sensor controls are clocked by the PIX line frame starts */
-	enc.subdev->frameStart.connect(delayedCtrls_.get(), &DelayedControls::applyControls);
+	enc.subdev->frameStart.connect(this, &CamssCameraData::frameStarted);
 
 	return 0;
 }
@@ -502,8 +638,7 @@ int CamssCameraData::loadIPA()
 	std::string tuningFile = ipa_->configurationFile(sensor_->model() + ".yaml",
 							 "uncalibrated.yaml");
 
-	IPACameraSensorInfo sensorInfo;
-	int ret = sensor_->sensorInfo(&sensorInfo);
+	int ret = sensor_->sensorInfo(&sensorInfo_);
 	if (ret)
 		return ret;
 
@@ -511,7 +646,7 @@ int CamssCameraData::loadIPA()
 	ControlInfoMap lensControls = lens ? lens->controls() : ControlInfoMap{};
 
 	ControlInfoMap ipaControls;
-	ret = ipa_->init({ tuningFile, sensor_->model() }, sensorInfo,
+	ret = ipa_->init({ tuningFile, sensor_->model() }, sensorInfo_,
 			 sensor_->controls(), lensControls, &ipaControls);
 	if (ret) {
 		LOG(Camss, Error) << "Failed to initialise the camss IPA";
@@ -802,54 +937,151 @@ CamssPath *CamssCameraData::pathOf(const Stream *stream)
 	return nullptr;
 }
 
-/*
- * Enable this camera's csiphy -> csid -> ispif -> pix links, and ispif ->
- * pix_view for a second stream, and drop any other link into those sink
- * pads. The other camera runs on its own csid, ispif and VFE, so it is not
- * affected. An enabled pix_view link needs valid formats on that path even
- * for the PIX line to start, so it is disabled for a single stream.
- */
-int CamssCameraData::enableRoute(bool view)
+/* The packed format of the sensor's frames as they are in memory */
+PixelFormat CamssCameraData::rawFormat() const
 {
-	MediaLink *viewLink = paths_[kPathView].link;
-	if (!view && viewLink) {
-		/* Whichever ispif, this camera's or another camera's */
-		for (MediaLink *link : viewLink->sink()->links()) {
-			if (!(link->flags() & MEDIA_LNK_FL_ENABLED) ||
-			    (link->flags() & MEDIA_LNK_FL_IMMUTABLE))
-				continue;
+	BayerFormat bayer = BayerFormat::fromMbusCode(bayerCode());
+	if (!bayer.isValid())
+		return {};
 
-			int ret = link->setEnabled(false);
-			if (ret) {
-				LOG(Camss, Error) << "Failed to disable "
-						  << link->source()->entity()->name()
-						  << " -> " << link->sink()->entity()->name();
-				return ret;
-			}
+	bayer.packing = BayerFormat::Packing::CSI2;
+
+	return bayer.toPixelFormat();
+}
+
+/* Raw frames are of the whole picture, at the sensor's own resolution */
+const CamssSensorMode *CamssCameraData::rawSensorMode() const
+{
+	const CamssSensorMode *best = nullptr;
+
+	for (const CamssSensorMode &mode : sensorModes_) {
+		if (!best || area(mode.size) > area(best->size) ||
+		    (mode.size == best->size &&
+		     mode.minFrameDuration < best->minFrameDuration))
+			best = &mode;
+	}
+
+	return best;
+}
+
+Size CamssCameraData::rawSize() const
+{
+	const CamssSensorMode *mode = rawSensorMode();
+	if (!mode)
+		return {};
+
+	return { mode->size.width - linePadding(), mode->size.height };
+}
+
+/*
+ * Raw frames beside the processed ones: an RDI of the VFE takes what the csid
+ * receives, through an ispif that no camera uses for its PIX line (they are
+ * four, the cameras take the one of their csiphy). Older kernels only let a
+ * csid feed one ispif: try both links to find out.
+ */
+void CamssCameraData::initRaw(MediaDevice *media)
+{
+	constexpr unsigned int kNumIspifs = 4;
+	const std::string vfe = "msm_vfe" + std::to_string(vfeIndex_);
+	const std::string ispif = "msm_ispif" + std::to_string(kNumIspifs - 1 - csidIndex_);
+	const std::string csid = csid_->entity()->name();
+
+	if (csidIndex_ >= kNumIspifs || !rawFormat().isValid() ||
+	    !media->getEntityByName(ispif) || !media->getEntityByName(vfe + "_rdi0"))
+		return;
+
+	CamssPath raw;
+	raw.subdev = V4L2Subdevice::fromEntityName(media, vfe + "_rdi0");
+	raw.video = V4L2VideoDevice::fromEntityName(media, vfe + "_video0");
+	rawIspif_ = V4L2Subdevice::fromEntityName(media, ispif);
+	rawIspifLink_ = media->link(csid, kSourcePad, ispif, kSinkPad);
+	raw.link = media->link(ispif, kSourcePad, vfe + "_rdi0", kSinkPad);
+
+	if (!raw.subdev || !raw.video || !rawIspif_ || !rawIspifLink_ || !raw.link ||
+	    raw.subdev->open() || raw.video->open() || rawIspif_->open())
+		return;
+
+	MediaLink *pix = route_.back();
+	const bool pixEnabled = pix->flags() & MEDIA_LNK_FL_ENABLED;
+	const bool both = (pixEnabled || !pix->setEnabled(true)) &&
+			  !disableLinks(rawIspifLink_->sink(), rawIspifLink_) &&
+			  ((rawIspifLink_->flags() & MEDIA_LNK_FL_ENABLED) ||
+			   !rawIspifLink_->setEnabled(true));
+	disableLinks(rawIspifLink_->sink());
+	if (!pixEnabled)
+		pix->setEnabled(false);
+	if (!both) {
+		LOG(Camss, Info) << csid << " feeds one ispif at a time: no raw frames";
+		return;
+	}
+
+	raw.video->bufferReady.connect(this, &CamssCameraData::imageBufferReady);
+	paths_[kPathRaw].subdev = std::move(raw.subdev);
+	paths_[kPathRaw].video = std::move(raw.video);
+	paths_[kPathRaw].link = raw.link;
+}
+
+/* Disable the links into a pad, whichever camera they are of */
+int CamssCameraData::disableLinks(MediaPad *sink, const MediaLink *keep)
+{
+	for (MediaLink *link : sink->links()) {
+		if (link == keep || !(link->flags() & MEDIA_LNK_FL_ENABLED) ||
+		    (link->flags() & MEDIA_LNK_FL_IMMUTABLE))
+			continue;
+
+		int ret = link->setEnabled(false);
+		if (ret) {
+			LOG(Camss, Error) << "Failed to disable "
+					  << link->source()->entity()->name()
+					  << " -> " << link->sink()->entity()->name();
+			return ret;
 		}
 	}
 
+	return 0;
+}
+
+/*
+ * Enable this camera's csiphy -> csid -> ispif -> pix links, ispif ->
+ * pix_view for a second stream and csid -> ispif -> rdi for the raw frames,
+ * and drop any other link into those sink pads. The other camera runs on its
+ * own csid, ispif and VFE, so it is not affected. An enabled link needs valid
+ * formats on its path even for the PIX line to start, so those of the unused
+ * paths are disabled.
+ */
+int CamssCameraData::enableRoute(bool view, bool raw)
+{
 	std::vector<MediaLink *> links = route_;
 	links.push_back(paths_[kPathEnc].link);
-	if (view)
-		links.push_back(viewLink);
+
+	const std::pair<bool, MediaLink *> optional[] = {
+		{ view, paths_[kPathView].link },
+		{ raw, hasRaw() ? rawIspifLink_ : nullptr },
+		{ raw, paths_[kPathRaw].link },
+	};
+	for (const auto &[wanted, link] : optional) {
+		if (!link)
+			continue;
+
+		if (wanted) {
+			links.push_back(link);
+			continue;
+		}
+
+		int ret = disableLinks(link->sink());
+		if (ret)
+			return ret;
+	}
 
 	for (MediaLink *link : links) {
-		for (MediaLink *other : link->sink()->links()) {
-			if (other == link || !(other->flags() & MEDIA_LNK_FL_ENABLED))
-				continue;
-			if (other->flags() & MEDIA_LNK_FL_IMMUTABLE)
-				continue;
-
-			int ret = other->setEnabled(false);
-			if (ret)
-				return ret;
-		}
+		int ret = disableLinks(link->sink(), link);
+		if (ret)
+			return ret;
 
 		if (link->flags() & MEDIA_LNK_FL_ENABLED)
 			continue;
 
-		int ret = link->setEnabled(true);
+		ret = link->setEnabled(true);
 		if (ret) {
 			LOG(Camss, Error)
 				<< "Failed to enable " << link->source()->entity()->name()
@@ -982,6 +1214,132 @@ int CamssCameraData::configurePath(CamssPath &path, const StreamConfiguration &c
 	*crop = outputCrop;
 	*compose = scaled;
 
+	const double ratioX = static_cast<double>(sensorSize.width) / scaled.width;
+	const double ratioY = static_cast<double>(sensorSize.height) / scaled.height;
+	path.viewX = outputCrop.x * ratioX;
+	path.viewY = outputCrop.y * ratioY;
+	path.viewWidth = output.width * ratioX;
+	path.viewHeight = output.height * ratioY;
+	path.compose = scaled;
+	path.crop = outputCrop;
+
+	return 0;
+}
+
+/*
+ * Have an output show the part of the picture a zoom leaves of it: what its
+ * proportions take of the crop, around the same point. Up to one pixel of the
+ * sensor for each one of the output the scaler and the crop of the VFE do it,
+ * with the parameters. Returns the area of the image to enlarge past that.
+ */
+Rectangle CamssCameraData::zoomPath(CamssPath &path, const Rectangle &crop)
+{
+	const Size &output = path.config.size;
+	const Size &frame = sensorInfo_.outputSize;
+	const Size area = sensorInfo_.activeArea.size();
+	const double pictureWidth = frame.width - linePadding();
+
+	auto widthIn = [&output](const Size &size) {
+		return std::min<double>(size.width, static_cast<double>(size.height) *
+							    output.width / output.height);
+	};
+	const double ratio = std::clamp(widthIn(crop.size()) / widthIn(area),
+					1.0 / kCamssMaxZoom, 1.0);
+	const double pixels = static_cast<double>(frame.width) / sensorInfo_.analogCrop.width;
+	const double shiftX = (crop.x + crop.width / 2.0 - area.width / 2.0) * pixels;
+	const double shiftY = (crop.y + crop.height / 2.0 - area.height / 2.0) * pixels;
+
+	const double width = path.viewWidth * ratio;
+	const double height = path.viewHeight * ratio;
+	const double x = std::clamp(path.viewX + (path.viewWidth - width) / 2 + shiftX,
+				    0.0, std::max(pictureWidth - width, 0.0));
+	const double y = std::clamp(path.viewY + (path.viewHeight - height) / 2 + shiftY,
+				    0.0, std::max(frame.height - height, 0.0));
+
+	const double scale = std::min(output.width / width, 1.0);
+	Size compose{ static_cast<unsigned int>(std::ceil(frame.width * scale)),
+		      static_cast<unsigned int>(std::ceil(frame.height * scale)) };
+	compose = compose.alignedUpTo(2, 2).boundedTo(frame).expandedTo(output);
+	compose.width &= ~1U;
+
+	/* The image around the middle of the view, within the frame */
+	const double left = (x + width / 2) * compose.width / frame.width - output.width / 2.0;
+	const double top = (y + height / 2) * compose.height / frame.height - output.height / 2.0;
+	Rectangle window{
+		static_cast<int>(std::clamp<double>(left, 0, compose.width - output.width)) & ~1,
+		static_cast<int>(std::clamp<double>(top, 0, compose.height - output.height)) & ~1,
+		output
+	};
+
+	path.compose = compose;
+	path.crop = window;
+
+	/* A pixel more or less is not worth it */
+	if (width > output.width - 4)
+		return {};
+
+	const double dx = x * compose.width / frame.width - window.x;
+	const double dy = y * compose.height / frame.height - window.y;
+	Rectangle enlarge{
+		static_cast<int>(std::lround(dx)) & ~1, static_cast<int>(std::lround(dy)) & ~1,
+		static_cast<unsigned int>(std::lround(width)) & ~1U,
+		static_cast<unsigned int>(std::lround(height)) & ~1U
+	};
+	return enlarge.boundedTo(Rectangle{ 0, 0, output });
+}
+
+void CamssCameraData::setZoom(const Rectangle &crop)
+{
+	if (crop == zoom_ || crop.isNull())
+		return;
+
+	for (unsigned int i = 0; i < kNumPixPaths; i++) {
+		if (paths_[i].enabled)
+			enlarge_[i] = zoomPath(paths_[i], crop);
+	}
+	zoom_ = crop;
+}
+
+/* Send the sensor frame to memory as it is */
+int CamssCameraData::configureRaw(const StreamConfiguration &cfg,
+				  const V4L2SubdeviceFormat &input)
+{
+	CamssPath &path = paths_[kPathRaw];
+
+	for (V4L2Subdevice *sd : { rawIspif_.get(), path.subdev.get() }) {
+		V4L2SubdeviceFormat format = input;
+		int ret = sd->setFormat(kSinkPad, &format);
+		if (ret)
+			return ret;
+
+		ret = sd->getFormat(kSourcePad, &format);
+		if (ret)
+			return ret;
+
+		if (format.code != input.code || format.size != input.size) {
+			LOG(Camss, Error) << sd->entity()->name()
+					  << " does not pass " << input
+					  << " through, gives " << format;
+			return -EINVAL;
+		}
+	}
+
+	V4L2DeviceFormat videoFormat;
+	videoFormat.fourcc = path.video->toV4L2PixelFormat(cfg.pixelFormat);
+	videoFormat.size = input.size;
+	videoFormat.planesCount = 1;
+	int ret = path.video->setFormat(&videoFormat);
+	if (ret)
+		return ret;
+
+	if (videoFormat.size != input.size ||
+	    videoFormat.planes[0].bpl != cfg.stride ||
+	    videoFormat.planes[0].size != cfg.frameSize) {
+		LOG(Camss, Error) << path.video->deviceNode() << " gives "
+				  << videoFormat << " for " << cfg.toString();
+		return -EINVAL;
+	}
+
 	return 0;
 }
 
@@ -992,13 +1350,28 @@ void CamssCameraData::updateControls(const ControlInfoMap &ipaControls)
 	for (const auto &[id, info] : ipaControls)
 		controls.emplace(id, info);
 
+	const Size area = sensorInfo_.activeArea.size();
+	if (!area.isNull()) {
+		const Rectangle whole{ 0, 0, area };
+		controls[&controls::ScalerCrop] =
+			ControlInfo(Rectangle{ 0, 0, area.width / kCamssMaxZoom,
+					       area.height / kCamssMaxZoom },
+				    whole, whole);
+	}
+	controls[&controls::draft::StillCapture] = ControlInfo(false, true, false);
+	controls[&controls::draft::NoiseReductionMode] = ControlInfo(
+		{ { ControlValue(controls::draft::NoiseReductionModeOff),
+		    ControlValue(controls::draft::NoiseReductionModeFast),
+		    ControlValue(controls::draft::NoiseReductionModeHighQuality) } },
+		ControlValue(controls::draft::NoiseReductionModeFast));
+
 	controlInfo_ = ControlInfoMap(std::move(controls), controls::controls);
 }
 
 CamssFrameInfo *CamssCameraData::prepareFrameInfo(Request *request)
 {
-	if (availableParamsBuffers_.empty() || availableStatsBuffers_.empty()) {
-		LOG(Camss, Error) << "Params or stats buffer underrun";
+	if (availableParamsBuffers_.empty()) {
+		LOG(Camss, Error) << "Params buffer underrun";
 		return nullptr;
 	}
 
@@ -1006,10 +1379,16 @@ CamssFrameInfo *CamssCameraData::prepareFrameInfo(Request *request)
 	info.request = request;
 	info.paramsBuffer = availableParamsBuffers_.front();
 	availableParamsBuffers_.pop();
-	info.statsBuffer = availableStatsBuffers_.front();
-	availableStatsBuffers_.pop();
 	info.paramsDone = false;
 	info.metadataDone = false;
+	info.timestamp = 0;
+	info.statsDone = false;
+	info.paramsSize = 0;
+	info.manual = false;
+	info.exact = false;
+	info.exactInFlight = false;
+	info.enlarge = {};
+	info.denoise = true;
 
 	return &info;
 }
@@ -1027,7 +1406,7 @@ CamssFrameInfo *CamssCameraData::findFrameInfo(Request *request)
 CamssFrameInfo *CamssCameraData::findFrameInfo(FrameBuffer *buffer)
 {
 	for (auto &[frame, info] : frameInfos_) {
-		if (info.paramsBuffer == buffer || info.statsBuffer == buffer)
+		if (info.paramsBuffer == buffer)
 			return &info;
 	}
 
@@ -1044,7 +1423,6 @@ void CamssCameraData::tryComplete(CamssFrameInfo *info, bool cancelled)
 		return;
 
 	availableParamsBuffers_.push(info->paramsBuffer);
-	availableStatsBuffers_.push(info->statsBuffer);
 
 	frameInfos_.erase(request->sequence());
 
@@ -1059,27 +1437,28 @@ void CamssCameraData::cancelPending()
 		Request *request = it->second.request;
 
 		availableParamsBuffers_.push(it->second.paramsBuffer);
-		availableStatsBuffers_.push(it->second.statsBuffer);
 		frameInfos_.erase(it);
 
 		pipe()->cancelRequest(request);
 	}
 }
 
-int CamssCameraData::runCpp(CamssPath &path, FrameBuffer *in, FrameBuffer *out)
+int CamssCameraData::runCpp(CamssPath &path, FrameBuffer *in, const SharedFD &out,
+			    uint32_t outOffset, bool denoise)
 {
-	const StreamConfiguration &cfg = path.stream.configuration();
+	const StreamConfiguration &cfg = path.config;
 	const camss::CppDenoiseWords &words = cppDenoise_.forGain(cppGain_);
 	std::vector<uint32_t> msg = camss::cppFrameMessage(cfg.size.width, cfg.size.height,
-							   cfg.stride, &words);
+							   cfg.stride,
+							   denoise ? &words : nullptr);
 	if (msg.empty())
 		return -EINVAL;
 
 	struct qcom_cpp_frame frame = {};
 	frame.in_fd = in->planes()[0].fd.get();
-	frame.out_fd = out->planes()[0].fd.get();
+	frame.out_fd = out.get();
 	frame.in_offset = in->planes()[0].offset;
-	frame.out_offset = out->planes()[0].offset;
+	frame.out_offset = outOffset;
 	frame.msg = reinterpret_cast<uintptr_t>(msg.data());
 	frame.words = msg.size();
 
@@ -1089,8 +1468,96 @@ int CamssCameraData::runCpp(CamssPath &path, FrameBuffer *in, FrameBuffer *out)
 	return 0;
 }
 
+int CamssCameraData::allocateScratch(CamssPath &path)
+{
+	DmaBufAllocator heap(DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap);
+	if (!heap.isValid())
+		return -ENODEV;
+
+	UniqueFD fd = heap.alloc("camss-zoom", path.config.frameSize);
+	if (!fd.isValid())
+		return -ENOMEM;
+
+	void *map = mmap(nullptr, path.config.frameSize, PROT_READ, MAP_SHARED,
+			 fd.get(), 0);
+	if (map == MAP_FAILED)
+		return -errno;
+
+	path.scratchFd = SharedFD(std::move(fd));
+	path.scratch = map;
+	path.scratchSize = path.config.frameSize;
+
+	return 0;
+}
+
+void CamssCameraData::freeScratch(CamssPath &path)
+{
+	if (path.scratch)
+		munmap(path.scratch, path.scratchSize);
+	path.scratch = nullptr;
+	path.scratchFd = SharedFD();
+}
+
+/* Noise reduction, and the part of the zoom that the VFE can't do */
+int CamssCameraData::filterImage(CamssPath &path, FrameBuffer *in, FrameBuffer *out,
+				 const Rectangle &enlarge, bool denoise)
+{
+	const FrameBuffer::Plane &plane = out->planes()[0];
+
+	if (enlarge.isNull() || (!path.scratch && allocateScratch(path)))
+		return runCpp(path, in, plane.fd, plane.offset, denoise);
+
+	int ret = runCpp(path, in, path.scratchFd, 0, denoise);
+	if (ret)
+		return ret;
+
+	MappedFrameBuffer mapped(out, MappedFrameBuffer::MapFlag::Write);
+	if (!mapped.isValid())
+		return mapped.error();
+
+	const Size &size = path.config.size;
+	const unsigned int stride = path.config.stride;
+	const uint8_t *in0 = static_cast<const uint8_t *>(path.scratch) +
+			     enlarge.y * stride + enlarge.x;
+	const uint8_t *in1 = static_cast<const uint8_t *>(path.scratch) +
+			     (size.height + enlarge.y / 2) * stride + enlarge.x;
+	uint8_t *out0 = mapped.planes()[0].data();
+	uint8_t *out1 = mapped.planes().size() > 1 ? mapped.planes()[1].data()
+						   : out0 + size.height * stride;
+
+	DmaSyncer syncIn(path.scratchFd, DmaSyncer::SyncType::Read);
+	DmaSyncer syncOut(plane.fd, DmaSyncer::SyncType::Write);
+
+	ret = libyuv::NV12Scale(in0, stride, in1, stride, enlarge.width, enlarge.height,
+				out0, stride, out1, stride, size.width, size.height,
+				libyuv::kFilterBilinear);
+
+	return ret ? -EINVAL : 0;
+}
+
 void CamssCameraData::imageBufferReady(FrameBuffer *buffer)
 {
+	/*
+	 * The statistics of the frame can go to the IPA before the image is
+	 * filtered: automatic exposure is waiting for them.
+	 */
+	if (running_ && buffer->metadata().status != FrameMetadata::FrameCancelled) {
+		Request *request = buffer->request();
+		for (CamssPath &path : paths_) {
+			auto it = path.cppTargets.find(buffer);
+			if (it != path.cppTargets.end())
+				request = it->second->request();
+		}
+
+		CamssFrameInfo *info = findFrameInfo(request);
+		const uint64_t timestamp = buffer->metadata().timestamp;
+		if (info && !info->timestamp) {
+			info->timestamp = timestamp;
+			newestImage_ = std::max(newestImage_, timestamp);
+			matchStats();
+		}
+	}
+
 	/* An internal buffer: filter it into the request's buffer */
 	for (CamssPath &path : paths_) {
 		auto it = path.cppTargets.find(buffer);
@@ -1107,7 +1574,11 @@ void CamssCameraData::imageBufferReady(FrameBuffer *buffer)
 		outMd.timestamp = md.timestamp;
 
 		if (md.status == FrameMetadata::FrameSuccess) {
-			int ret = runCpp(path, buffer, out);
+			const CamssFrameInfo *outInfo = findFrameInfo(out->request());
+			int ret = filterImage(path, buffer, out,
+					      outInfo ? outInfo->enlarge[&path - paths_]
+						      : Rectangle{},
+					      !outInfo || outInfo->denoise);
 			if (ret) {
 				LOG(Camss, Error) << "CPP failed: " << strerror(-ret);
 				outMd.status = FrameMetadata::FrameError;
@@ -1134,8 +1605,10 @@ void CamssCameraData::imageBufferReady(FrameBuffer *buffer)
 				next->_d()->cancel();
 				Request *nextRequest = next->request();
 				CamssFrameInfo *nextInfo = findFrameInfo(nextRequest);
-				if (pipe()->completeBuffer(nextRequest, next) && nextInfo)
+				if (pipe()->completeBuffer(nextRequest, next) && nextInfo) {
+					imagesDone(*nextInfo);
 					tryComplete(nextInfo, true);
+				}
 			}
 		}
 
@@ -1163,8 +1636,33 @@ void CamssCameraData::imageBufferReady(FrameBuffer *buffer)
 	    sensor_->model() == "ov5648")
 		buffer->_d()->metadata().status = FrameMetadata::FrameStartup;
 
-	if (pipe()->completeBuffer(request, buffer))
-		tryComplete(info, cancelled);
+	if (paths_[kPathRaw].enabled &&
+	    request->findBuffer(&paths_[kPathRaw].stream) == buffer && rawQueued_)
+		rawQueued_--;
+
+	if (!pipe()->completeBuffer(request, buffer))
+		return;
+
+	imagesDone(*info);
+	tryComplete(info, cancelled);
+
+	/* The next one may have been waiting to change the exposure */
+	if (running_)
+		queueWaiting();
+}
+
+/* The images of a request are in: its exposure is no longer needed */
+void CamssCameraData::imagesDone(CamssFrameInfo &info)
+{
+	if (!info.exactInFlight)
+		return;
+
+	info.exactInFlight = false;
+	if (--exactFrames_ || manualExposure_ || !resume_)
+		return;
+
+	exposure_.set(*resume_);
+	resume_.reset();
 }
 
 void CamssCameraData::paramsBufferReady(FrameBuffer *buffer)
@@ -1179,36 +1677,96 @@ void CamssCameraData::paramsBufferReady(FrameBuffer *buffer)
 
 void CamssCameraData::statsBufferReady(FrameBuffer *buffer)
 {
-	CamssFrameInfo *info = findFrameInfo(buffer);
-	if (!info)
+	if (!running_ || buffer->metadata().status == FrameMetadata::FrameCancelled)
 		return;
 
-	if (buffer->metadata().status != FrameMetadata::FrameSuccess) {
-		info->metadataDone = true;
-		tryComplete(info);
+	auto map = statsMaps_.find(buffer);
+	if (buffer->metadata().status != FrameMetadata::FrameSuccess ||
+	    map == statsMaps_.end() || map->second.planes().empty() ||
+	    map->second.planes()[0].size() < sizeof(struct camss_vfe46_stats)) {
+		releaseStats(buffer);
 		return;
 	}
 
 	/*
-	 * The statistics header carries the frame number in the numbering of
-	 * the PIX line frame start events that clock the sensor controls
-	 * (the V4L2 buffer sequence is rebased to the first buffer dequeued).
+	 * The header has the number of the frame, as counted by the frame start
+	 * events of the PIX line that the sensor controls are written at.
 	 */
-	uint32_t sequence = buffer->metadata().sequence;
-	auto map = statsMaps_.find(buffer);
-	if (map != statsMaps_.end() && !map->second.planes().empty() &&
-	    map->second.planes()[0].size() >= sizeof(struct camss_vfe46_stats)) {
-		const auto *hdr = reinterpret_cast<const struct camss_vfe46_stats *>(
-			map->second.planes()[0].data());
-		sequence = hdr->frame_sequence;
-	}
-	ControlList sensorControls = delayedCtrls_->get(sequence);
-
-	ipa_->processStats(info->request->sequence(), buffer->cookie(),
-			   sensorControls);
+	const auto *hdr = reinterpret_cast<const struct camss_vfe46_stats *>(
+		map->second.planes()[0].data());
+	newStats_.push_back({ buffer, hdr->frame_sequence,
+			      buffer->metadata().timestamp, false });
+	matchStats();
 }
 
-void CamssCameraData::paramsComputed(unsigned int frame, uint32_t bytesused)
+/*
+ * The statistics go to the request that has the images of the same frame. Not
+ * every frame has any, and the two can come in either order, but both have the
+ * time of the end of the frame. Two requests can share a frame, when they are
+ * for different streams.
+ */
+void CamssCameraData::matchStats()
+{
+	for (auto it = newStats_.begin(); it != newStats_.end();) {
+		CamssFrameStats &stats = *it;
+
+		for (auto &[frame, info] : frameInfos_) {
+			if (!info.timestamp || info.statsDone)
+				continue;
+
+			const uint64_t apart = info.timestamp > stats.timestamp
+						     ? info.timestamp - stats.timestamp
+						     : stats.timestamp - info.timestamp;
+			if (apart < kCamssSameFrame) {
+				info.statsDone = true;
+				stats.used = true;
+				ipaStats_[frame] = stats.buffer;
+				ipa_->processStats(frame, stats.buffer->cookie(),
+						   exposure_.get(stats.sequence));
+			} else if (info.timestamp < stats.timestamp) {
+				/* They come in order: there are none for this one */
+				LOG(Camss, Debug) << "No statistics for request " << frame;
+				info.statsDone = true;
+				ipa_->processStats(frame, kCamssNoStats,
+						   exposure_.get(std::max(stats.sequence, 1U) - 1));
+			}
+		}
+
+		/*
+		 * Another image of the frame may still come: the newest are
+		 * kept, and the ones before if no image has been later.
+		 */
+		const bool keep = std::next(it) == newStats_.end() ||
+				  (!stats.used && newestImage_ < stats.timestamp &&
+				   newStats_.size() <= kCamssStatsKept);
+		if (keep) {
+			++it;
+		} else {
+			FrameBuffer *buffer = stats.buffer;
+			it = newStats_.erase(it);
+			releaseStats(buffer);
+		}
+	}
+}
+
+/* Give a buffer back to the driver, once nobody reads it any more */
+void CamssCameraData::releaseStats(FrameBuffer *buffer)
+{
+	for (const CamssFrameStats &stats : newStats_) {
+		if (stats.buffer == buffer)
+			return;
+	}
+	for (const auto &[frame, used] : ipaStats_) {
+		if (used == buffer)
+			return;
+	}
+
+	if (running_ && stats_->queueBuffer(buffer))
+		LOG(Camss, Error) << "Failed to queue a statistics buffer";
+}
+
+void CamssCameraData::paramsComputed(unsigned int frame, uint32_t bytesused,
+				     bool manual, const ControlList &sensorControls)
 {
 	auto it = frameInfos_.find(frame);
 	if (it == frameInfos_.end())
@@ -1219,10 +1777,181 @@ void CamssCameraData::paramsComputed(unsigned int frame, uint32_t bytesused)
 		return;
 
 	CamssFrameInfo &info = it->second;
+	info.paramsSize = bytesused;
+	info.sensorControls = sensorControls;
+	info.manual = manual;
+	/* A picture and the raw frames of a burst are worth a few frames */
+	info.exact = manual &&
+		     (info.request->controls().get(controls::draft::StillCapture).value_or(false) ||
+		      (paths_[kPathRaw].enabled &&
+		       info.request->findBuffer(&paths_[kPathRaw].stream)));
+
+	waiting_.push_back(frame);
+	queueWaiting();
+}
+
+void CamssCameraData::frameStarted(uint32_t sequence)
+{
+	if (!running_)
+		return;
+
+	frame_ = exposure_.frameStart(sequence, paths_[kPathEnc].subdev->frameStartTime());
+
+	queueWaiting();
+
+	if (!rawStreaming_ || rawQueued_ || exactFrames_ || !waiting_.empty()) {
+		rawIdle_ = 0;
+	} else if (++rawIdle_ > kCamssRawIdleFrames) {
+		paths_[kPathRaw].video->streamOff();
+		rawStreaming_ = false;
+		rawIdle_ = 0;
+	}
+}
+
+/* Hand the requests to the hardware, in order, as far as their exposure allows */
+void CamssCameraData::queueWaiting()
+{
+	while (!waiting_.empty()) {
+		auto it = frameInfos_.find(waiting_.front());
+		if (it != frameInfos_.end() && !setExposure(it->second))
+			break;
+
+		waiting_.pop_front();
+		if (it != frameInfos_.end())
+			queueFrame(it->second);
+	}
+
+	/*
+	 * The raw frames run beside the PIX line, and only while there are
+	 * buffers for them: they are 750 MB each second.
+	 */
+	if (rawQueued_ && !rawStreaming_ && videoStreaming_) {
+		CamssPath &path = paths_[kPathRaw];
+		if (path.video->streamOn())
+			LOG(Camss, Error) << "Failed to start " << path.video->deviceNode();
+		rawStreaming_ = true;
+	}
+}
+
+/*
+ * Give the sensor the exposure of a request. Returns false for one that has to
+ * wait: for the images of an earlier one, or for its own exposure to be in
+ * force when the next frame starts.
+ */
+bool CamssCameraData::setExposure(CamssFrameInfo &info)
+{
+	/* The first frame gets it, if set before the sensor streams */
+	if (!videoStreaming_) {
+		if (info.manual) {
+			exposure_.apply(info.sensorControls);
+			manualExposure_ = true;
+			lastManual_ = info.request->sequence();
+		}
+		return true;
+	}
+
+	if (!info.manual) {
+		if (!manualExposure_)
+			return true;
+
+		/* Automatic exposure goes on from where it was */
+		manualExposure_ = false;
+		if (exactFrames_)
+			resume_ = info.sensorControls;
+		else
+			exposure_.set(info.sensorControls);
+		return true;
+	}
+
+	if (exactFrames_ && exposure_.differs(info.sensorControls))
+		return false;
+
+	exposure_.set(info.sensorControls);
+	manualExposure_ = true;
+	lastManual_ = info.request->sequence();
+	resume_.reset();
+
+	if (!info.exact)
+		return true;
+
+	const std::optional<uint32_t> settled = exposure_.settled();
+	return settled && *settled <= frame_ + 1;
+}
+
+/*
+ * Add to the parameters of a request what is not up to the IPA: the part of the
+ * frame each output takes, and the image they are for, which the driver waits
+ * for. Returns the size they come to.
+ */
+uint32_t CamssCameraData::completeParams(CamssFrameInfo &info)
+{
+	std::vector<uint32_t> records;
+	bool named = false;
+
+	/* A record: the type, an offset these have no use for, the words of data */
+	for (unsigned int i = 0; i < kNumPixPaths; i++) {
+		CamssPath &path = paths_[i];
+		if (!path.enabled)
+			continue;
+
+		const uint32_t output = i == kPathEnc ? CAMSS_VFE46_OUTPUT_ENC
+						      : CAMSS_VFE46_OUTPUT_VIEW;
+		records.insert(records.end(),
+			       { CAMSS_VFE46_REC_ZOOM, 0, 5, output,
+				 path.compose.width, path.compose.height,
+				 static_cast<uint32_t>(path.crop.x),
+				 static_cast<uint32_t>(path.crop.y) });
+
+		if (!info.request->findBuffer(&path.stream))
+			continue;
+
+		path.images++;
+		if (!named)
+			records.insert(records.end(),
+				       { CAMSS_VFE46_REC_IMAGE, 0, 2, output,
+					 path.images });
+		named = true;
+	}
+
+	const size_t bytes = records.size() * sizeof(uint32_t);
+	const size_t size = info.paramsSize + bytes;
+	const auto map = paramsMaps_.find(info.paramsBuffer);
+	if (map == paramsMaps_.end() || map->second.planes().empty() ||
+	    size > map->second.planes()[0].size() || size > CAMSS_VFE46_PARAMS_MAX_SIZE)
+		return info.paramsSize;
+
+	uint8_t *params = map->second.planes()[0].data();
+	memcpy(params + info.paramsSize, records.data(), bytes);
+	reinterpret_cast<struct camss_vfe46_params *>(params)->data_size += bytes;
+
+	return size;
+}
+
+void CamssCameraData::queueFrame(CamssFrameInfo &info)
+{
 	Request *request = info.request;
+	const unsigned int frame = request->sequence();
 	int ret;
 
+	const auto &crop = request->controls().get(controls::ScalerCrop);
+	if (crop)
+		setZoom(*crop);
+	if (!zoom_.isNull())
+		request->_d()->metadata().set(controls::ScalerCrop, zoom_);
+	info.enlarge = enlarge_;
+
+	const auto &noise = request->controls().get(controls::draft::NoiseReductionMode);
+	if (noise)
+		denoise_ = *noise != controls::draft::NoiseReductionModeOff;
+	info.denoise = denoise_;
+
+	if (info.exact) {
+		info.exactInFlight = true;
+		exactFrames_++;
+	}
+
 	/* A buffer the driver refuses never completes: do not wait for it */
+	const uint32_t bytesused = completeParams(info);
 	if (bytesused > CAMSS_VFE46_PARAMS_MAX_SIZE) {
 		LOG(Camss, Error) << "Parameters of frame " << frame
 				  << " overflow the buffer";
@@ -1235,13 +1964,6 @@ void CamssCameraData::paramsComputed(unsigned int frame, uint32_t bytesused)
 					  << " rejected: " << strerror(-ret);
 			info.paramsDone = true;
 		}
-	}
-
-	ret = stats_->queueBuffer(info.statsBuffer);
-	if (ret) {
-		LOG(Camss, Error) << "Failed to queue the statistics of frame "
-				  << frame;
-		info.metadataDone = true;
 	}
 
 	/* A request holds a buffer for either stream or for both */
@@ -1268,9 +1990,14 @@ void CamssCameraData::paramsComputed(unsigned int frame, uint32_t bytesused)
 		if (ret) {
 			LOG(Camss, Error) << "Failed to queue the image of frame "
 					  << frame << " for stream " << stream;
+			if (path)
+				path->images--;
 			buffer->_d()->cancel();
-			pipe()->completeBuffer(request, buffer);
+			if (pipe()->completeBuffer(request, buffer))
+				imagesDone(info);
 			failed = true;
+		} else if (path == &paths_[kPathRaw]) {
+			rawQueued_++;
 		}
 	}
 
@@ -1278,12 +2005,13 @@ void CamssCameraData::paramsComputed(unsigned int frame, uint32_t bytesused)
 	 * The PIX line starts with the parameters queued so far as its
 	 * initial state, so the image nodes are only started once the first
 	 * request's parameters are in. The encoder node starts the PIX line
-	 * and goes first, even without a buffer; the viewfinder path only
-	 * runs beside it.
+	 * and the sensor and goes first, even without a buffer; the others
+	 * only run beside it.
 	 */
 	if (!videoStreaming_) {
 		videoStreaming_ = true;
-		for (CamssPath &path : paths_) {
+		for (unsigned int i = 0; i < kNumPixPaths; i++) {
+			CamssPath &path = paths_[i];
 			if (!path.enabled)
 				continue;
 
@@ -1302,6 +2030,13 @@ void CamssCameraData::paramsComputed(unsigned int frame, uint32_t bytesused)
 
 void CamssCameraData::metadataReady(unsigned int frame, const ControlList &metadata)
 {
+	auto stats = ipaStats_.find(frame);
+	if (stats != ipaStats_.end()) {
+		FrameBuffer *buffer = stats->second;
+		ipaStats_.erase(stats);
+		releaseStats(buffer);
+	}
+
 	auto it = frameInfos_.find(frame);
 	if (it == frameInfos_.end())
 		return;
@@ -1324,10 +2059,18 @@ void CamssCameraData::setSensorControls(unsigned int frame,
 					const ControlList &sensorControls,
 					const ControlList &lensControls)
 {
-	if (!delayedCtrls_->push(sensorControls))
-		LOG(Camss, Error) << "Sensor controls of frame " << frame
-				  << " dropped: only exposure, analogue gain,"
-				  << " vblank and hblank are delayed";
+	/*
+	 * What automatic exposure makes of a frame. It has no say while the
+	 * last request has an exposure of its own, nor with the frames from
+	 * before that one.
+	 */
+	if (!sensorControls.empty() && !manualExposure_ &&
+	    (!lastManual_ || frame > *lastManual_)) {
+		if (exactFrames_)
+			resume_ = sensorControls;
+		else
+			exposure_.set(sensorControls);
+	}
 
 	CameraLens *lens = sensor_->focusLens();
 	if (!lens || !lensControls.contains(V4L2_CID_FOCUS_ABSOLUTE))
@@ -1353,10 +2096,26 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
 	if (orientation != requestedOrientation)
 		status = Adjusted;
 
-	/* Processed streams from the encoder and the viewfinder paths */
-	const unsigned int maxStreams = data_->hasView() ? kNumPaths : 1;
-	if (config_.size() > maxStreams) {
-		config_.resize(maxStreams);
+	/*
+	 * Processed streams from the encoder and the viewfinder paths, and the
+	 * raw frames of the sensor beside them.
+	 */
+	const PixelFormat rawFormat = data_->hasRaw() ? data_->rawFormat() : PixelFormat();
+	auto isRaw = [&](const StreamConfiguration &cfg) {
+		return rawFormat.isValid() &&
+		       BayerFormat::fromPixelFormat(cfg.pixelFormat).isValid();
+	};
+
+	const unsigned int maxStreams = data_->hasView() ? kNumPixPaths : 1;
+	unsigned int pixStreams = 0;
+	unsigned int rawStreams = 0;
+	for (auto it = config_.begin(); it != config_.end();) {
+		if (isRaw(*it) ? rawStreams++ < 1 : pixStreams++ < maxStreams) {
+			++it;
+			continue;
+		}
+
+		it = config_.erase(it);
 		status = Adjusted;
 	}
 
@@ -1372,6 +2131,15 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
 	};
 
 	for (StreamConfiguration &cfg : config_) {
+		if (isRaw(cfg)) {
+			if (cfg.pixelFormat != rawFormat || cfg.size != data_->rawSize()) {
+				cfg.pixelFormat = rawFormat;
+				cfg.size = data_->rawSize();
+				status = Adjusted;
+			}
+			continue;
+		}
+
 		if (cfg.pixelFormat != formats::NV12) {
 			LOG(Camss, Debug) << "Format adjusted to " << formats::NV12;
 			cfg.pixelFormat = formats::NV12;
@@ -1385,9 +2153,11 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
 	 * The largest stream (the first of equal ones) takes the encoder path
 	 * and picks the sensor mode, whatever the order of the streams.
 	 */
-	unsigned int enc = 0;
-	for (unsigned int i = 1; i < config_.size(); i++) {
-		if (area(config_[i].size) > area(config_[enc].size))
+	std::optional<unsigned int> enc;
+	for (unsigned int i = 0; i < config_.size(); i++) {
+		if (isRaw(config_[i]))
+			continue;
+		if (!enc || area(config_[i].size) > area(config_[*enc].size))
 			enc = i;
 	}
 
@@ -1399,7 +2169,8 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
 
 	/*
 	 * The sensor mode must cover every stream, not only the largest: a
-	 * 4:3 viewfinder beside 16:9 video needs the lines of the full array.
+	 * 4:3 viewfinder beside 16:9 video needs the lines of the full array,
+	 * and raw frames all of its pixels.
 	 */
 	Size needed;
 	for (const StreamConfiguration &cfg : config_)
@@ -1427,6 +2198,30 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
 
 	for (unsigned int i = 0; i < config_.size(); i++) {
 		StreamConfiguration &cfg = config_[i];
+
+		if (isRaw(cfg)) {
+			const CamssPath &raw = data_->paths_[kPathRaw];
+
+			/* The end of the lines may not be part of the picture */
+			V4L2DeviceFormat format;
+			format.fourcc = raw.video->toV4L2PixelFormat(cfg.pixelFormat);
+			format.size = sensorFormat_.size;
+			format.planesCount = 1;
+			if (raw.video->tryFormat(&format) ||
+			    format.size != sensorFormat_.size ||
+			    format.size.width < cfg.size.width ||
+			    format.size.height != cfg.size.height)
+				return Invalid;
+
+			cfg.stride = format.planes[0].bpl;
+			cfg.frameSize = format.planes[0].size;
+			cfg.lumaLines = 0;
+			if (!cfg.bufferCount)
+				cfg.bufferCount = kCamssRawBufferCount;
+			cfg.setStream(const_cast<Stream *>(&raw.stream));
+			continue;
+		}
+
 		const CamssPath &path = data_->paths_[i == enc ? kPathEnc : kPathView];
 
 		/* Both paths scale down from the same sensor frame */
@@ -1513,9 +2308,12 @@ PipelineHandlerCamss::generateConfiguration(Camera *camera,
 	if (roles.empty())
 		return config;
 
-	const unsigned int maxStreams = data->hasView() ? kNumPaths : 1;
-	if (roles.size() > maxStreams) {
-		LOG(Camss, Error) << "Only " << maxStreams << " streams are supported";
+	const unsigned int maxStreams = data->hasView() ? kNumPixPaths : 1;
+	const unsigned int rawStreams = std::count(roles.begin(), roles.end(), StreamRole::Raw);
+	if (rawStreams > (data->hasRaw() ? 1 : 0) || roles.size() - rawStreams > maxStreams) {
+		LOG(Camss, Error) << "Only " << maxStreams << " streams"
+				  << (data->hasRaw() ? " and a raw one" : "")
+				  << " are supported";
 		return nullptr;
 	}
 
@@ -1524,6 +2322,10 @@ PipelineHandlerCamss::generateConfiguration(Camera *camera,
 
 	for (const StreamRole &role : roles) {
 		switch (role) {
+		case StreamRole::Raw:
+			sizes.push_back(data->rawSize());
+			break;
+
 		case StreamRole::StillCapture:
 			sizes.push_back(maxSize);
 			break;
@@ -1544,26 +2346,30 @@ PipelineHandlerCamss::generateConfiguration(Camera *camera,
 	 * viewfinder beside another stream smaller than it, so that it lands
 	 * on the viewfinder path.
 	 */
-	if (roles.size() == kNumPaths) {
-		for (unsigned int i = 0; i < kNumPaths; i++) {
-			const unsigned int other = 1 - i;
+	for (unsigned int i = 0; i < roles.size(); i++) {
+		for (unsigned int other = 0; other < roles.size(); other++) {
 			if (roles[i] == StreamRole::Viewfinder &&
 			    roles[other] != StreamRole::Viewfinder &&
+			    roles[other] != StreamRole::Raw &&
 			    area(sizes[i]) >= area(sizes[other]))
 				sizes[i] = Size{ 1280, 720 }.boundedTo(sizes[other]);
 		}
 	}
 
-	std::map<PixelFormat, std::vector<SizeRange>> streamFormats = {
+	const std::map<PixelFormat, std::vector<SizeRange>> pixFormats = {
 		{ formats::NV12, { SizeRange(kCamssMinSize, maxSize,
 					     kCamssWidthAlign, kCamssHeightAlign) } },
 	};
+	const std::map<PixelFormat, std::vector<SizeRange>> rawFormats = {
+		{ data->rawFormat(), { SizeRange(data->rawSize()) } },
+	};
 
-	for (const Size &size : sizes) {
-		StreamConfiguration cfg{ StreamFormats{ streamFormats } };
-		cfg.pixelFormat = formats::NV12;
-		cfg.size = size;
-		cfg.bufferCount = kCamssStreamBufferCount;
+	for (unsigned int i = 0; i < roles.size(); i++) {
+		const bool raw = roles[i] == StreamRole::Raw;
+		StreamConfiguration cfg{ StreamFormats{ raw ? rawFormats : pixFormats } };
+		cfg.pixelFormat = raw ? data->rawFormat() : formats::NV12;
+		cfg.size = sizes[i];
+		cfg.bufferCount = raw ? kCamssRawBufferCount : kCamssStreamBufferCount;
 
 		config->addConfiguration(cfg);
 	}
@@ -1589,15 +2395,25 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 		pathConfigs[path - data->paths_] = &cfg;
 	}
 
+	/*
+	 * The PIX line runs for the statistics of a session with only raw
+	 * frames too, with no image to write.
+	 */
+	StreamConfiguration idle;
 	if (!pathConfigs[kPathEnc]) {
-		LOG(Camss, Error) << "No stream on the encoder path";
-		return -EINVAL;
+		idle.pixelFormat = formats::NV12;
+		idle.size = { 640, 480 };
+		idle.stride = idle.size.width;
+		idle.frameSize = idle.stride * idle.size.height * 3 / 2;
+		idle.bufferCount = 1;
+		pathConfigs[kPathEnc] = &idle;
 	}
 
 	for (CamssPath &path : data->paths_)
 		path.enabled = false;
 
-	ret = data->enableRoute(pathConfigs[kPathView] != nullptr);
+	ret = data->enableRoute(pathConfigs[kPathView] != nullptr,
+				pathConfigs[kPathRaw] != nullptr);
 	if (ret)
 		return ret;
 
@@ -1641,7 +2457,7 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 	 */
 	Rectangle crop;
 	Size compose;
-	for (unsigned int i = 0; i < kNumPaths; i++) {
+	for (unsigned int i = 0; i < kNumPixPaths; i++) {
 		if (!pathConfigs[i])
 			continue;
 
@@ -1654,6 +2470,7 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 			return ret;
 
 		path.enabled = true;
+		path.config = *pathConfigs[i];
 
 		LOG(Camss, Info) << camera->id() << ": "
 				 << path.subdev->entity()->name()
@@ -1664,6 +2481,19 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 			crop = pathCrop;
 			compose = pathCompose;
 		}
+	}
+
+	if (pathConfigs[kPathRaw]) {
+		ret = data->configureRaw(*pathConfigs[kPathRaw], format);
+		if (ret)
+			return ret;
+
+		data->paths_[kPathRaw].enabled = true;
+		data->paths_[kPathRaw].config = *pathConfigs[kPathRaw];
+
+		LOG(Camss, Info) << camera->id() << ": raw frames "
+				 << pathConfigs[kPathRaw]->toString() << ", stride "
+				 << pathConfigs[kPathRaw]->stride;
 	}
 
 	V4L2DeviceFormat metaFormat;
@@ -1692,6 +2522,10 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 	ret = data->sensor_->sensorInfo(&ipaConfig.sensorInfo);
 	if (ret)
 		return ret;
+	data->sensorInfo_ = ipaConfig.sensorInfo;
+	data->zoom_ = {};
+	data->enlarge_ = {};
+	data->denoise_ = true;
 
 	ipaConfig.sensorControls = data->sensor_->controls();
 	if (CameraLens *lens = data->sensor_->focusLens())
@@ -1737,8 +2571,7 @@ int PipelineHandlerCamss::allocateBuffers(Camera *camera)
 	unsigned int ipaBufferId = 1;
 	int ret;
 
-	auto addBuffers = [&](const std::vector<std::unique_ptr<FrameBuffer>> &buffers,
-			      std::queue<FrameBuffer *> &available) {
+	auto addBuffers = [&](const std::vector<std::unique_ptr<FrameBuffer>> &buffers) {
 		for (const std::unique_ptr<FrameBuffer> &buffer : buffers) {
 			std::span<const FrameBuffer::Plane> planes = buffer->planes();
 
@@ -1746,19 +2579,23 @@ int PipelineHandlerCamss::allocateBuffers(Camera *camera)
 			data->ipaBuffers_.emplace_back(buffer->cookie(),
 						       std::vector<FrameBuffer::Plane>{ planes.begin(),
 											planes.end() });
-			available.push(buffer.get());
 		}
 	};
 
 	ret = data->params_->allocateBuffers(kCamssBufferCount, &data->paramsBuffers_);
 	if (ret < 0)
 		return ret;
-	addBuffers(data->paramsBuffers_, data->availableParamsBuffers_);
+	addBuffers(data->paramsBuffers_);
+	for (const std::unique_ptr<FrameBuffer> &buffer : data->paramsBuffers_) {
+		data->availableParamsBuffers_.push(buffer.get());
+		data->paramsMaps_.emplace(buffer.get(),
+					  MappedFrameBuffer(buffer.get(), MappedFrameBuffer::MapFlag::ReadWrite));
+	}
 
 	ret = data->stats_->allocateBuffers(kCamssBufferCount, &data->statsBuffers_);
 	if (ret < 0)
 		return ret;
-	addBuffers(data->statsBuffers_, data->availableStatsBuffers_);
+	addBuffers(data->statsBuffers_);
 	for (const std::unique_ptr<FrameBuffer> &buffer : data->statsBuffers_)
 		data->statsMaps_.emplace(buffer.get(),
 					 MappedFrameBuffer(buffer.get(), MappedFrameBuffer::MapFlag::Read));
@@ -1770,7 +2607,7 @@ int PipelineHandlerCamss::allocateBuffers(Camera *camera)
 		if (!path.enabled)
 			continue;
 
-		const StreamConfiguration &cfg = path.stream.configuration();
+		const StreamConfiguration &cfg = path.config;
 		unsigned int count = std::max(cfg.bufferCount, kCamssBufferCount);
 
 		/* NV12 streams, previews and stills alike, go through the CPP */
@@ -1811,7 +2648,9 @@ void PipelineHandlerCamss::freeBuffers(Camera *camera)
 	data->ipaBuffers_.clear();
 
 	data->availableParamsBuffers_ = {};
-	data->availableStatsBuffers_ = {};
+	data->newStats_.clear();
+	data->ipaStats_.clear();
+	data->paramsMaps_.clear();
 	data->paramsBuffers_.clear();
 	data->statsMaps_.clear();
 	data->statsBuffers_.clear();
@@ -1825,6 +2664,7 @@ void PipelineHandlerCamss::freeBuffers(Camera *camera)
 		path.cppFree = {};
 		path.cppBuffers.clear();
 		path.cpp = false;
+		data->freeScratch(path);
 	}
 	if (data->params_->releaseBuffers())
 		LOG(Camss, Error) << "Failed to release parameters buffers";
@@ -1867,7 +2707,20 @@ int PipelineHandlerCamss::start(Camera *camera, [[maybe_unused]] const ControlLi
 	if (data->sensor_->setControls(&sensorControls) || failed)
 		LOG(Camss, Warning) << "Failed to set the starting exposure";
 
-	data->delayedCtrls_->reset();
+	const IPACameraSensorInfo &info = data->sensorInfo_;
+	data->exposure_.reset(info.minLineLength * 1.0s / info.pixelRate,
+			      info.outputSize.height);
+	data->frame_ = 0;
+	data->waiting_.clear();
+	data->exactFrames_ = 0;
+	data->manualExposure_ = false;
+	data->lastManual_.reset();
+	data->resume_.reset();
+	data->rawStreaming_ = false;
+	data->rawQueued_ = 0;
+	data->rawIdle_ = 0;
+	for (CamssPath &path : data->paths_)
+		path.images = 0;
 
 	ret = data->paths_[kPathEnc].subdev->setFrameStartEnabled(true);
 	if (ret)
@@ -1899,6 +2752,11 @@ int PipelineHandlerCamss::start(Camera *camera, [[maybe_unused]] const ControlLi
 	data->videoStreaming_ = false;
 	data->running_ = true;
 
+	/* Every frame has its statistics, whatever request it is for */
+	data->newestImage_ = 0;
+	for (const std::unique_ptr<FrameBuffer> &buffer : data->statsBuffers_)
+		data->releaseStats(buffer.get());
+
 	return 0;
 }
 
@@ -1909,8 +2767,9 @@ void PipelineHandlerCamss::stopDevice(Camera *camera)
 	data->running_ = false;
 
 	/*
-	 * Images first, the viewfinder before the encoder node that runs the
-	 * PIX line, statistics after them, then parameters.
+	 * Images first, the raw frames and the viewfinder before the encoder
+	 * node that runs the PIX line and the sensor, statistics after them,
+	 * then parameters.
 	 */
 	for (unsigned int i = kNumPaths; i-- > 0;) {
 		CamssPath &path = data->paths_[i];
@@ -1924,6 +2783,7 @@ void PipelineHandlerCamss::stopDevice(Camera *camera)
 
 	data->ipa_->stop();
 
+	data->waiting_.clear();
 	data->cancelPending();
 
 	freeBuffers(camera);
@@ -2050,7 +2910,8 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
 		LOG(Camss, Info) << sensor->name() << " on msm_csiphy" << index
 				 << ", msm_csid" << *csid << ", msm_ispif" << *csid
 				 << ", " << vfeName
-				 << (data->hasView() ? " with the viewfinder path" : "");
+				 << (data->hasView() ? " with the viewfinder path" : "")
+				 << (data->hasRaw() ? " and raw frames" : "");
 
 		const std::string id = data->sensor_->id();
 		std::set<Stream *> streams;

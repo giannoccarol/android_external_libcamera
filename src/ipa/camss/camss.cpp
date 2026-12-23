@@ -3,7 +3,10 @@
  * Qualcomm CAMSS VFE 4.6 hardware ISP image processing algorithms
  */
 
+#include <algorithm>
+#include <cmath>
 #include <map>
+#include <optional>
 #include <string.h>
 #include <vector>
 
@@ -63,6 +66,8 @@ protected:
 
 private:
 	void updateControls(ControlInfoMap *ipaControls);
+	ControlList exposureControls(uint32_t exposure, double gain,
+				     int32_t minFrameLines) const;
 	void setControls(const uint32_t frame, const IPAFrameContext &frameContext);
 
 	std::map<unsigned int, MappedFrameBuffer> buffers_;
@@ -134,35 +139,52 @@ int IPACamss::start()
 	return 0;
 }
 
+/*
+ * An exposure for the sensor, with a frame of at least minFrameLines that is
+ * long enough for it: the sensor keeps a margin between the exposure and the
+ * frame length.
+ */
+ControlList IPACamss::exposureControls(uint32_t exposure, double gain,
+				       int32_t minFrameLines) const
+{
+	ControlList ctrls(context_.sensorControls);
+	agc::prepareControls(ctrls, context_.camHelper.get(), exposure, gain);
+
+	const auto vblank = context_.sensorControls.find(V4L2_CID_VBLANK);
+	const auto limits = context_.sensorControls.find(V4L2_CID_EXPOSURE);
+	if (vblank == context_.sensorControls.end() ||
+	    limits == context_.sensorControls.end())
+		return ctrls;
+
+	const int32_t height = context_.sensorInfo.outputSize.height;
+	const int32_t margin = height + vblank->second.def().get<int32_t>() -
+			       limits->second.max().get<int32_t>();
+	const int32_t lines = std::max(static_cast<int32_t>(exposure) + margin,
+				       minFrameLines);
+	ctrls.set(V4L2_CID_VBLANK,
+		  std::clamp(lines - height, vblank->second.min().get<int32_t>(),
+			     vblank->second.max().get<int32_t>()));
+
+	return ctrls;
+}
+
 void IPACamss::startControls([[maybe_unused]] const uint32_t frame,
 			     ControlList *sensorControls)
 {
 	const agc::ActiveState &agc = context_.activeState.agc;
 
-	ControlList ctrls(context_.sensorControls);
-	agc::prepareControls(ctrls, context_.camHelper.get(),
-			     agc.automatic.exposure, agc.automatic.gain);
-
 	/*
 	 * The mode's default frame length may be too short for the exposure,
-	 * the 8 ms frames of a 120 fps mode: make the frame long enough, with
-	 * the margin the sensor keeps between exposure and frame length.
+	 * the 8 ms frames of a 120 fps mode, but never needs to be shorter.
 	 */
+	int32_t frameLines = 0;
 	const auto vblank = context_.sensorControls.find(V4L2_CID_VBLANK);
-	const auto exposure = context_.sensorControls.find(V4L2_CID_EXPOSURE);
-	if (vblank != context_.sensorControls.end() &&
-	    exposure != context_.sensorControls.end()) {
-		const int32_t height = context_.sensorInfo.outputSize.height;
-		const int32_t margin = height + vblank->second.def().get<int32_t>() -
-				       exposure->second.max().get<int32_t>();
-		const int32_t needed = static_cast<int32_t>(agc.automatic.exposure) +
-				       margin - height;
-		ctrls.set(V4L2_CID_VBLANK,
-			  std::clamp(needed, vblank->second.def().get<int32_t>(),
-				     vblank->second.max().get<int32_t>()));
-	}
+	if (vblank != context_.sensorControls.end())
+		frameLines = context_.sensorInfo.outputSize.height +
+			     vblank->second.def().get<int32_t>();
 
-	*sensorControls = std::move(ctrls);
+	*sensorControls = exposureControls(agc.automatic.exposure,
+					   agc.automatic.gain, frameLines);
 }
 
 void IPACamss::stop()
@@ -247,24 +269,44 @@ void IPACamss::computeParams(const uint32_t frame, const uint32_t bufferId)
 	for (const auto &algo : algorithms())
 		algo->prepare(context_, frame, frameContext, &params);
 
-	paramsComputed.emit(frame, params.bytesused());
+	/*
+	 * The values are final here: those of a request that locks automatic
+	 * exposure come from what it last got to.
+	 */
+	const agc::FrameContext &agc = frameContext.agc;
+	const bool manual = !agc.autoExposureEnabled && !agc.autoGainEnabled;
+	const int32_t frameLines =
+		std::lround(agc.minFrameDuration / context_.configuration.agc.lineDuration);
+
+	paramsComputed.emit(frame, params.bytesused(), manual,
+			    exposureControls(agc.exposure, agc.gain, frameLines));
 }
 
 void IPACamss::processStats(const uint32_t frame, const uint32_t bufferId,
 			    const ControlList &sensorControls)
 {
 	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
-	Vfe46Stats stats(buffers_.at(bufferId).planes()[0]);
+	/* A frame can go without statistics: the pipeline handler has no buffer then */
+	const auto buffer = buffers_.find(bufferId);
+	std::optional<Vfe46Stats> stats;
+	if (buffer != buffers_.end())
+		stats.emplace(buffer->second.planes()[0]);
 
 	std::tie(frameContext.sensor.exposure, frameContext.sensor.gain) =
 		agc::extractControls(sensorControls, context_.camHelper.get());
+	frameContext.sensor.frameLines =
+		sensorControls.contains(V4L2_CID_VBLANK)
+			? context_.sensorInfo.outputSize.height +
+				  sensorControls.get(V4L2_CID_VBLANK).get<int32_t>()
+			: 0;
 
 	ControlList metadata(controls::controls);
 
 	for (const auto &a : algorithms()) {
 		Algorithm *algo = static_cast<Algorithm *>(a.get());
 
-		algo->process(context_, frame, frameContext, &stats, metadata);
+		algo->process(context_, frame, frameContext, stats ? &*stats : nullptr,
+			      metadata);
 	}
 
 	setControls(frame, frameContext);
@@ -274,11 +316,22 @@ void IPACamss::processStats(const uint32_t frame, const uint32_t bufferId,
 
 void IPACamss::setControls(const uint32_t frame, const IPAFrameContext &frameContext)
 {
+	ControlList lensCtrls(context_.lensControls);
+	if (context_.configuration.lens)
+		lensCtrls.set(V4L2_CID_FOCUS_ABSOLUTE,
+			      static_cast<int32_t>(context_.activeState.af.position));
+
+	/* The sensor got the exposure of the request before the frame */
+	if (!frameContext.agc.autoExposureEnabled && !frameContext.agc.autoGainEnabled) {
+		setSensorControls.emit(frame, ControlList(context_.sensorControls), lensCtrls);
+		return;
+	}
+
 	/*
 	 * The frame context's exposure and gain were taken when its request
 	 * was queued, the whole request queue ago. In auto mode send the newest
 	 * result: the statistics are matched with the values the sensor really
-	 * had, from the delayed controls. Manual values stay with their frame.
+	 * had. Manual values stay with their frame.
 	 */
 	const agc::ActiveState &agc = context_.activeState.agc;
 	const uint32_t exposure = frameContext.agc.autoExposureEnabled
@@ -290,11 +343,6 @@ void IPACamss::setControls(const uint32_t frame, const IPAFrameContext &frameCon
 	agc::prepareControls(ctrls, context_.camHelper.get(), exposure, gain);
 	if (frameContext.agc.vblank && context_.sensorControls.count(V4L2_CID_VBLANK))
 		ctrls.set(V4L2_CID_VBLANK, static_cast<int32_t>(frameContext.agc.vblank));
-
-	ControlList lensCtrls(context_.lensControls);
-	if (context_.configuration.lens)
-		lensCtrls.set(V4L2_CID_FOCUS_ABSOLUTE,
-			      static_cast<int32_t>(context_.activeState.af.position));
 
 	setSensorControls.emit(frame, ctrls, lensCtrls);
 }

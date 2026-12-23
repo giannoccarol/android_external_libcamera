@@ -40,6 +40,9 @@ static constexpr uint32_t kRememberFromFrame = 20;
 /* Starting point of a camera that hasn't run yet: dim indoor light */
 static constexpr utils::Duration kDefaultStartExposure = std::chrono::milliseconds(66);
 
+/* Weight of the part of the picture the user chose, against the whole */
+static constexpr double kWindowWeight = 0.8;
+
 /* Longest frame to start with, until a request asks for a shorter one */
 static constexpr utils::Duration kStartFrameDuration = std::chrono::microseconds(33333);
 
@@ -48,6 +51,9 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 	/* flickerPeriod: microseconds, 8333 for 60 Hz mains, 10000 for 50 Hz */
 	flickerPeriod_ = std::chrono::microseconds(
 		tuningData["flickerPeriod"].get<uint32_t>().value_or(0));
+
+	context.ctrlMap[&controls::draft::AeWindows] =
+		ControlInfo(Rectangle{}, Rectangle(65535, 65535, 65535, 65535), Rectangle{});
 
 	return agc_.init(tuningData, context.camHelper.get(), {
 		.sensorInfo = context.sensorInfo,
@@ -69,6 +75,9 @@ int Agc::configure(IPAContext &context,
 
 	seed(context.configuration.agc, context.activeState.agc,
 	     kStartFrameDuration);
+
+	window_ = {};
+	crop_ = {};
 
 	return 0;
 }
@@ -156,8 +165,25 @@ void Agc::queueRequest(IPAContext &context, const uint32_t frame,
 			     longest);
 	}
 
+	const auto &windows = controls.get(controls::draft::AeWindows);
+	if (windows)
+		window_ = windows->empty() ? Rectangle{} : (*windows)[0];
+	const auto &crop = controls.get(controls::ScalerCrop);
+	if (crop)
+		crop_ = *crop;
+
 	agc_.queueRequest(context.configuration.agc, context.activeState.agc,
 			  frameContext.agc, controls);
+
+	/* Manual without values is a lock, until the application gives some */
+	auto &hold = context.activeState.agcHold;
+	if (frameContext.agc.autoExposureEnabled || frameContext.agc.autoGainEnabled)
+		hold.locked = true;
+	else if (controls.contains(controls::ExposureTime.id()) ||
+		 controls.contains(controls::AnalogueGain.id()))
+		hold.locked = false;
+	frameContext.locked = hold.locked && !frameContext.agc.autoExposureEnabled &&
+			      !frameContext.agc.autoGainEnabled;
 }
 
 void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
@@ -189,24 +215,49 @@ private:
 
 } /* namespace */
 
+/*
+ * What the picture shows, which a zoom makes smaller than the frame, or mostly
+ * the part of it the user is interested in.
+ */
+RGB<double> Agc::meter(const IPAContext &context, const Vfe46Stats &stats) const
+{
+	BgMeans all = bgMeans(context, stats, false, crop_);
+	if (window_.isNull())
+		return all.rgb;
+
+	BgMeans window = bgMeans(context, stats, false, window_);
+	if (!window.regions)
+		return all.rgb;
+
+	return window.rgb * kWindowWeight + all.rgb * (1.0 - kWindowWeight);
+}
+
 void Agc::process(IPAContext &context, const uint32_t frame,
 		  IPAFrameContext &frameContext, const Vfe46Stats *stats,
 		  ControlList &metadata)
 {
+	const bool manual = !frameContext.agc.autoExposureEnabled &&
+			    !frameContext.agc.autoGainEnabled;
+
 	/*
 	 * The first frame after stream-on need not follow the programmed
-	 * exposure: the OV5648 returns a near-white one. Don't steer by it.
+	 * exposure: the OV5648 returns a near-white one. Don't steer by it, nor
+	 * by the frames that have an exposure of their own: automatic exposure
+	 * goes on from where it was.
 	 */
-	if (frame > 0 && stats && stats->valid(CAMSS_VFE46_STATS_BG)) {
+	if (frame > 0 && !manual && stats && stats->valid(CAMSS_VFE46_STATS_BG)) {
 		/* The image the user sees has the white balance applied */
-		RGB<double> means = bgMeans(context, *stats, false).rgb;
+		RGB<double> means = meter(context, *stats);
 		const RGB<double> &wb = frameContext.awb.gains;
 		means = RGB<double>({ means.r() * wb.r(), means.g() * wb.g(),
 				      means.b() * wb.b() });
 
 		std::vector<uint32_t> bins(kHistBins, 0);
 		std::span<const uint32_t> bh = stats->get<uint32_t>(CAMSS_VFE46_STATS_BHIST);
-		if (bh.size() >= kVfe46BhistBins * 4) {
+		if (!window_.isNull()) {
+			/* The rest of the picture has no say in it */
+			bins[std::clamp<int>(means.g() * kHistBins, 0, kHistBins - 1)] = 1;
+		} else if (bh.size() >= kVfe46BhistBins * 4) {
 			/* Gr and Gb counts, interleaved after R and B */
 			for (unsigned int i = 0; i < kVfe46BhistBins; i++)
 				bins[i * kHistBins / kVfe46BhistBins] +=
@@ -234,12 +285,9 @@ void Agc::process(IPAContext &context, const uint32_t frame,
 
 		const auto &state = context.activeState.agc;
 		if (frameContext.agc.autoExposureEnabled && frameContext.agc.autoGainEnabled) {
-			auto &hold = context.activeState.agcHold;
-
-			hold.valid = true;
-			hold.light = state.automatic.exposure * state.automatic.gain;
-			hold.digital = state.automatic.digitalGain *
-				       state.automatic.quantizationGain;
+			context.activeState.agcHold.digital =
+				state.automatic.digitalGain *
+				state.automatic.quantizationGain;
 		}
 
 		if (frame >= kRememberFromFrame && state.autoExposureEnabled &&
@@ -249,12 +297,26 @@ void Agc::process(IPAContext &context, const uint32_t frame,
 					state.automatic.gain *
 					state.automatic.quantizationGain *
 					state.automatic.digitalGain;
-
-		return;
+	} else {
+		agc_.process(context.configuration.agc, context.activeState.agc,
+			     frameContext.agc, std::nullopt, metadata);
 	}
 
-	agc_.process(context.configuration.agc, context.activeState.agc,
-		     frameContext.agc, std::nullopt, metadata);
+	/* What the frame was captured with, which its request may not know */
+	const auto &sensor = frameContext.sensor;
+	if (sensor.exposure && sensor.gain > 0.0) {
+		const utils::Duration line = context.configuration.agc.lineDuration;
+
+		metadata.set(controls::AnalogueGain, static_cast<float>(sensor.gain));
+		metadata.set(controls::ExposureTime,
+			     static_cast<int32_t>(std::lround(
+				     utils::Duration(sensor.exposure * line).get<std::micro>())));
+		if (sensor.frameLines)
+			metadata.set(controls::FrameDuration,
+				     static_cast<int64_t>(std::lround(
+					     utils::Duration(sensor.frameLines * line)
+						     .get<std::micro>())));
+	}
 }
 
 REGISTER_IPA_ALGORITHM(Agc, "Agc")

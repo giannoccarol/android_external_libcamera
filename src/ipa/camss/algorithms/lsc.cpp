@@ -36,7 +36,7 @@ static constexpr uint32_t kRolloffBankBit = 1u << 16;
 static constexpr uint32_t kRolloffRamRed[] = { 0x1d, 0x21 };
 static constexpr uint32_t kRolloffRamBlue[] = { 0x1e, 0x22 };
 
-/* Frames between two tables, for the bank switch to have been latched */
+/* Frames between two tables that only follow the colour of the light */
 static constexpr uint32_t kMinInterval = 8;
 
 /*
@@ -93,6 +93,9 @@ int Lsc::init(IPAContext &context, const ValueNode &tuningData)
 		sets_.push_back(std::move(set));
 	}
 
+	context.ctrlMap[&controls::LensShadingCorrectionEnable] =
+		ControlInfo(false, true, true);
+
 	return 0;
 }
 
@@ -104,6 +107,8 @@ int Lsc::configure([[maybe_unused]] IPAContext &context,
 
 	modeSets_ = sets_;
 	lastFrame_ = 0;
+	enabled_ = true;
+	changed_ = false;
 
 	/* The part of the mesh that a cropped mode reads */
 	if (area.isNull() || crop.isNull() ||
@@ -177,6 +182,19 @@ void Lsc::writeMesh(const Mesh &mesh, unsigned int bank, Vfe46Params *params) co
 	params->dmi32(kRolloffRamBlue[bank], blue);
 }
 
+void Lsc::queueRequest([[maybe_unused]] IPAContext &context,
+		       [[maybe_unused]] const uint32_t frame,
+		       [[maybe_unused]] IPAFrameContext &frameContext,
+		       const ControlList &controls)
+{
+	const auto &enable = controls.get(controls::LensShadingCorrectionEnable);
+	if (!enable || *enable == enabled_)
+		return;
+
+	enabled_ = *enable;
+	changed_ = true;
+}
+
 void Lsc::prepare(IPAContext &context, const uint32_t frame,
 		  IPAFrameContext &frameContext, Vfe46Params *params)
 {
@@ -191,20 +209,42 @@ void Lsc::prepare(IPAContext &context, const uint32_t frame,
 		state.bank = 0;
 	} else {
 		/* A step nobody sees: 10 mired move the corners by about 1 % */
-		if (std::abs(1e6 / ct - 1e6 / state.ct) < 10.0 ||
-		    frame - lastFrame_ < kMinInterval)
+		if (!changed_ && (std::abs(1e6 / ct - 1e6 / state.ct) < 10.0 ||
+				  frame - lastFrame_ < kMinInterval))
 			return;
 
 		/* The other bank, then switch at the next frame */
 		state.bank ^= 1;
 	}
 
-	writeMesh(meshFor(ct), state.bank, params);
+	Mesh mesh = meshFor(ct);
+	if (!enabled_)
+		for (auto &channel : mesh)
+			std::fill(channel.begin(), channel.end(), 1.0f);
+	writeMesh(mesh, state.bank, params);
+	changed_ = false;
+
+	map_.resize(4 * kNodes);
+	for (unsigned int n = 0; n < kNodes; n++)
+		for (unsigned int c = 0; c < 4; c++)
+			map_[4 * n + c] = std::max(mesh[c][n], 1.0f);
+
 	params->write(kRolloffCfg, kRolloffGrid | (state.bank ? kRolloffBankBit : 0));
 
 	state.ct = ct;
 	state.valid = true;
 	lastFrame_ = frame;
+}
+
+void Lsc::process([[maybe_unused]] IPAContext &context,
+		  [[maybe_unused]] const uint32_t frame,
+		  [[maybe_unused]] IPAFrameContext &frameContext,
+		  [[maybe_unused]] const Vfe46Stats *stats,
+		  ControlList &metadata)
+{
+	if (!map_.empty())
+		metadata.set(controls::draft::LensShadingMap,
+			     std::span<const float>(map_));
 }
 
 REGISTER_IPA_ALGORITHM(Lsc, "Lsc")

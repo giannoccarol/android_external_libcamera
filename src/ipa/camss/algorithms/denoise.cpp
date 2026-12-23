@@ -13,6 +13,8 @@
 
 #include <linux/qcom-camss-vfe46.h>
 
+#include <libcamera/control_ids.h>
+
 #include "libcamera/internal/value_node.h"
 
 namespace libcamera {
@@ -126,7 +128,18 @@ int Denoise::configure([[maybe_unused]] IPAContext &context,
 {
 	current_ = 0;
 	bank_ = 0;
+	enabled_ = true;
 	return 0;
+}
+
+void Denoise::queueRequest([[maybe_unused]] IPAContext &context,
+			   [[maybe_unused]] const uint32_t frame,
+			   [[maybe_unused]] IPAFrameContext &frameContext,
+			   const ControlList &controls)
+{
+	const auto &mode = controls.get(controls::draft::NoiseReductionMode);
+	if (mode)
+		enabled_ = *mode != controls::draft::NoiseReductionModeOff;
 }
 
 unsigned int Denoise::selectRegion(double gain) const
@@ -192,7 +205,7 @@ void Denoise::prepare(IPAContext &context,
 	/* The digital gain raises the noise as much: Awb has set it by now */
 	gain *= std::max(1.0, frameContext.digitalGain);
 
-	unsigned int idx = selectRegion(gain);
+	unsigned int idx = enabled_ ? selectRegion(gain) : 0;
 
 	/*
 	 * The first frame of every start rewrites the state Base left in bank

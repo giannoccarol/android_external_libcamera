@@ -71,24 +71,27 @@ struct IPAActiveState {
 	} af;
 
 	/*
-	 * Exposure as last measured with both auto loops on: the light
-	 * (lines times gain) and the digital gain applied on top, so that
-	 * locking auto exposure keeps the picture as it was.
+	 * The digital gain automatic exposure last got to, so that locking it
+	 * keeps the picture as it was, and whether manual exposure means that.
 	 */
 	struct {
-		bool valid = false;
-		double light = 0.0;
 		double digital = 1.0;
+		bool locked = true;
 	} agcHold;
 };
 
 struct IPAFrameContext : public FrameContext {
 	agc::FrameContext agc;
 
+	/* What the frame was captured with */
 	struct {
 		uint32_t exposure;
 		double gain;
+		uint32_t frameLines;
 	} sensor;
+
+	/* Automatic exposure locked, not values of the application */
+	bool locked;
 
 	/* Gain applied after the sensor, through the white balance gains */
 	double digitalGain;

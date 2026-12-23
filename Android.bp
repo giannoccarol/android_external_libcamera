@@ -79,6 +79,7 @@ cc_library_shared {
         "libdl",
         "libEGL",
         "libGLESv2",
+        "libyuv",
     ],
     static_libs: [
         "libyaml",

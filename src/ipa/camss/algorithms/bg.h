@@ -24,10 +24,11 @@ struct BgMeans {
 
 /*
  * Mean R, G, B of the Bayer grid over the regions that are neither dark nor
- * clipped, without any white balance applied.
+ * clipped, without any white balance applied. A window, in the coordinates of
+ * the active area of the sensor, leaves out the regions around it.
  */
 BgMeans bgMeans(const IPAContext &context, const Vfe46Stats &stats,
-		bool skipExtremes);
+		bool skipExtremes, const Rectangle &window = {});
 
 } /* namespace ipa::camss::algorithms */
 

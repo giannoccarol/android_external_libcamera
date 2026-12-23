@@ -33,6 +33,7 @@ public:
 private:
 	void seed(const agc::Session &session, agc::ActiveState &state,
 		  utils::Duration frameDuration) const;
+	RGB<double> meter(const IPAContext &context, const Vfe46Stats &stats) const;
 
 	AgcAlgorithm agc_;
 	/*
@@ -41,6 +42,9 @@ private:
 	 * carries over to the next time this camera is opened or configured.
 	 */
 	utils::Duration lastExposure_{};
+	/* The part of the picture to expose for, and what a zoom leaves of it */
+	Rectangle window_;
+	Rectangle crop_;
 	/* Mains light flicker period the exposure time is kept a multiple of */
 	utils::Duration flickerPeriod_{};
 
