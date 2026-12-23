@@ -18,6 +18,7 @@
 #include <libcamera/formats.h>
 #include <libcamera/geometry.h>
 
+#include "camera_hal_config.h"
 #include "camera_metadata.h"
 
 class CameraCapabilities
@@ -27,7 +28,7 @@ public:
 
 	int initialize(std::shared_ptr<libcamera::Camera> camera,
 		       int orientation, int facing,
-		       const std::string &flashLed = {});
+		       const CameraConfigData &config = {});
 
 	CameraMetadata *staticMetadata() const { return staticMetadata_.get(); }
 	libcamera::PixelFormat toPixelFormat(int format) const;
@@ -35,6 +36,25 @@ public:
 	std::pair<libcamera::PixelFormat, libcamera::PixelFormat>
 		conversionFormats(int format) const;
 	unsigned int maxJpegBufferSize() const { return maxJpegBufferSize_; }
+
+	/* The lens, with a made up one when the configuration doesn't have it */
+	float focalLength() const { return config_.focalLength > 0 ? config_.focalLength : 1.0f; }
+	float aperture() const { return config_.aperture > 0 ? config_.aperture : 0.0253f; }
+	/* Noise of the raw frames, see CameraConfigData */
+	const std::array<double, 3> &noise() const { return config_.noise; }
+
+	/* Exposure compensation: a third of a stop for each step */
+	static constexpr int kCompensationSteps = 3;
+	static constexpr int kMaxCompensation = 3 * kCompensationSteps;
+
+	/* Nodes of the lens shading map, as LensShadingMap has them */
+	static constexpr unsigned int kShadingMapWidth = 17;
+	static constexpr unsigned int kShadingMapHeight = 13;
+
+	/* Colour temperature of a white balance mode, 0 for the others */
+	static int32_t whiteBalanceTemperature(uint8_t mode);
+
+	bool manualWhiteBalance() const { return manualAwb_; }
 
 	std::unique_ptr<CameraMetadata> requestTemplateManual() const;
 	std::unique_ptr<CameraMetadata> requestTemplatePreview() const;
@@ -74,7 +94,7 @@ private:
 
 	int facing_;
 	bool hasFlash_;
-	std::string flashLed_;
+	CameraConfigData config_;
 	int orientation_;
 	bool rawStreamAvailable_;
 	bool highSpeedVideoAvailable_ = false;
@@ -93,5 +113,6 @@ private:
 	std::set<int32_t> availableResultKeys_;
 
 	bool afSupported_ = false;
+	bool manualAwb_ = false;
 	float minFocusDistance_ = 0.0f;
 };

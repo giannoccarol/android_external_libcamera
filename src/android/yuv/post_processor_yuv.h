@@ -40,5 +40,6 @@ private:
 	unsigned int destinationNumPlanes_;
 	libcamera::Size cropSize_;
 	unsigned int cropOffset_ = 0;
+	unsigned int cropOffsetChroma_ = 0;
 	std::vector<uint8_t> scaled_;
 };

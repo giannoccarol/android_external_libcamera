@@ -154,6 +154,17 @@ const std::map<PixelFormat, const std::vector<PixelFormat>> yuvConversions = {
 	{ formats::XRGB8888, { formats::NV12 } },
 };
 
+/*
+ * Sensors send their pixels packed, which the raw post-processor spreads over
+ * the 16 bits each that Android's RAW16 has.
+ */
+const std::map<PixelFormat, PixelFormat> rawConversions = {
+	{ formats::SBGGR10_CSI2P, formats::SBGGR16 },
+	{ formats::SGBRG10_CSI2P, formats::SGBRG16 },
+	{ formats::SGRBG10_CSI2P, formats::SGRBG16 },
+	{ formats::SRGGB10_CSI2P, formats::SRGGB16 },
+};
+
 const std::map<camera_metadata_enum_android_info_supported_hardware_level, std::string>
 hwLevelStrings = {
 	{ ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED,  "LIMITED" },
@@ -250,7 +261,37 @@ std::vector<U> setMetadata(CameraMetadata *metadata, uint32_t tag,
 	return values;
 }
 
+/* A matrix as Android has them, in rational numbers */
+std::vector<camera_metadata_rational_t> rationals(std::span<const float> matrix)
+{
+	constexpr int32_t denominator = 10000;
+	std::vector<camera_metadata_rational_t> values;
+
+	for (float v : matrix)
+		values.push_back({ static_cast<int32_t>(std::lround(v * denominator)),
+				   denominator });
+
+	return values;
+}
+
+/* The lights of the white balance modes */
+const std::map<uint8_t, int32_t> whiteBalanceModes = {
+	{ ANDROID_CONTROL_AWB_MODE_INCANDESCENT, 2850 },
+	{ ANDROID_CONTROL_AWB_MODE_WARM_FLUORESCENT, 3000 },
+	{ ANDROID_CONTROL_AWB_MODE_FLUORESCENT, 4000 },
+	{ ANDROID_CONTROL_AWB_MODE_DAYLIGHT, 5500 },
+	{ ANDROID_CONTROL_AWB_MODE_CLOUDY_DAYLIGHT, 6500 },
+	{ ANDROID_CONTROL_AWB_MODE_SHADE, 7500 },
+	{ ANDROID_CONTROL_AWB_MODE_TWILIGHT, 10000 },
+};
+
 } /* namespace */
+
+int32_t CameraCapabilities::whiteBalanceTemperature(uint8_t mode)
+{
+	auto it = whiteBalanceModes.find(mode);
+	return it == whiteBalanceModes.end() ? 0 : it->second;
+}
 
 bool CameraCapabilities::validateManualSensorCapability()
 {
@@ -313,30 +354,26 @@ bool CameraCapabilities::validateManualPostProcessingCapability()
 		return false;
 	}
 
+	if (!staticMetadata_->entryContains<uint8_t>(ANDROID_TONEMAP_AVAILABLE_TONE_MAP_MODES,
+						     ANDROID_TONEMAP_MODE_CONTRAST_CURVE)) {
+		LOG(HAL, Info) << noMode << "missing tone curve";
+		return false;
+	}
+
+	if (!staticMetadata_->entryContains<uint8_t>(ANDROID_SHADING_AVAILABLE_MODES,
+						     ANDROID_SHADING_MODE_OFF) ||
+	    !staticMetadata_->entryContains<uint8_t>(ANDROID_STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES,
+						     ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_ON)) {
+		LOG(HAL, Info) << noMode << "missing lens shading map";
+		return false;
+	}
+
 	/*
-	 * \todo return true here after we satisfy all the requirements:
+	 * The gains and the matrix of the colour correction come with the
+	 * white balance, and there is no correction of the aberrations. See
 	 * https://developer.android.com/reference/android/hardware/camera2/CameraMetadata#REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING
-	 * Manual tonemap control
-	 *     android.tonemap.curve
-	 *     android.tonemap.mode
-	 *     android.tonemap.maxCurvePoints
-	 *     android.tonemap.gamma
-	 *     android.tonemap.presetCurve
-	 * Manual white balance control
-	 *     android.colorCorrection.transform
-	 *     android.colorCorrection.gains
-	 * Manual lens shading map control
-	 *     android.shading.mode
-	 *     android.statistics.lensShadingMapMode
-	 *     android.statistics.lensShadingMap
-	 *     android.lens.info.shadingMapSize
-	 * Manual aberration correction control (if aberration correction is supported)
-	 *     android.colorCorrection.aberrationMode
-	 *     android.colorCorrection.availableAberrationModes
-	 * Auto white balance lock
-	 *     android.control.awbLock
 	 */
-	return false;
+	return true;
 }
 
 bool CameraCapabilities::validateBurstCaptureCapability()
@@ -438,13 +475,13 @@ void CameraCapabilities::computeHwLevel(
 
 int CameraCapabilities::initialize(std::shared_ptr<Camera> camera,
 				   int orientation, int facing,
-				   const std::string &flashLed)
+				   const CameraConfigData &config)
 {
 	camera_ = camera;
 	orientation_ = orientation;
 	facing_ = facing;
-	hasFlash_ = !flashLed.empty();
-	flashLed_ = flashLed;
+	config_ = config;
+	hasFlash_ = !config.flash.empty();
 	rawStreamAvailable_ = false;
 	maxFrameDuration_ = 0;
 
@@ -512,6 +549,11 @@ CameraCapabilities::initializeRawResolutions(const PixelFormat &pixelFormat)
 	StreamConfiguration &cfg = cameraConfig->at(0);
 	const StreamFormats &formats = cfg.formats();
 	supportedResolutions = formats.sizes(pixelFormat);
+
+	/* Android wants whole frames of the sensor */
+	if (supportedResolutions.size() > 1)
+		supportedResolutions = { *std::max_element(supportedResolutions.begin(),
+							   supportedResolutions.end()) };
 
 	return supportedResolutions;
 }
@@ -714,6 +756,21 @@ int CameraCapabilities::initializeStreamConfigurations()
 				}
 			}
 
+			/* Raw frames come packed from the sensor */
+			if (!mappedFormat.isValid() && androidFormat == HAL_PIXEL_FORMAT_RAW16) {
+				for (const auto &[packed, unpacked] : rawConversions) {
+					cfg.pixelFormat = packed;
+
+					CameraConfiguration::Status status = cameraConfig->validate();
+					if (status != CameraConfiguration::Invalid &&
+					    cfg.pixelFormat == packed) {
+						mappedFormat = packed;
+						conversionMap_[androidFormat] = { packed, unpacked };
+						break;
+					}
+				}
+			}
+
 			if (!mappedFormat.isValid()) {
 				/* If the format is not mandatory, skip it. */
 				if (!camera3Format.mandatory)
@@ -780,11 +837,11 @@ int CameraCapabilities::initializeStreamConfigurations()
 		const PixelFormatInfo &info = PixelFormatInfo::info(mappedFormat);
 		switch (info.colourEncoding) {
 		case PixelFormatInfo::ColourEncodingRAW:
-			if (info.bitsPerPixel != 16)
+			if (androidFormat != HAL_PIXEL_FORMAT_RAW16)
 				continue;
 
-			rawStreamAvailable_ = true;
 			resolutions = initializeRawResolutions(mappedFormat);
+			rawStreamAvailable_ = !resolutions.empty();
 			break;
 
 		case PixelFormatInfo::ColourEncodingYUV:
@@ -992,6 +1049,7 @@ int CameraCapabilities::initializeStaticMetadata()
 		ANDROID_JPEG_THUMBNAIL_QUALITY,
 		ANDROID_JPEG_THUMBNAIL_SIZE,
 		ANDROID_LENS_APERTURE,
+		ANDROID_LENS_FOCAL_LENGTH,
 		ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
 		ANDROID_NOISE_REDUCTION_MODE,
 		ANDROID_SCALER_CROP_REGION,
@@ -1087,19 +1145,25 @@ int CameraCapabilities::initializeStaticMetadata()
 	std::vector<uint8_t> aeAvailableModes = {
 		ANDROID_CONTROL_AE_MODE_ON,
 	};
-	if (manualAe)
+	if (manualAe) {
 		aeAvailableModes.push_back(ANDROID_CONTROL_AE_MODE_OFF);
+		availableRequestKeys_.insert(ANDROID_SENSOR_EXPOSURE_TIME);
+		availableRequestKeys_.insert(ANDROID_SENSOR_FRAME_DURATION);
+		availableRequestKeys_.insert(ANDROID_SENSOR_SENSITIVITY);
+	}
 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_AVAILABLE_MODES,
 				  aeAvailableModes);
 
+	const bool compensation = camControls.count(controls::ExposureValue.id());
 	std::vector<int32_t> aeCompensationRange = {
-		0, 0,
+		compensation ? -kMaxCompensation : 0,
+		compensation ? kMaxCompensation : 0,
 	};
 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_COMPENSATION_RANGE,
 				  aeCompensationRange);
 
 	const camera_metadata_rational_t aeCompensationStep[] = {
-		{ 0, 1 }
+		{ compensation ? 1 : 0, compensation ? kCompensationSteps : 1 }
 	};
 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_COMPENSATION_STEP,
 				  aeCompensationStep);
@@ -1146,20 +1210,39 @@ int CameraCapabilities::initializeStaticMetadata()
 				  availableStabilizationModes);
 
 	/*
-	 * \todo Inspect the camera capabilities to report the available
-	 * AWB modes. Default to AUTO as CTS tests require it.
+	 * White balance for lights of a known colour, and with gains and a
+	 * matrix of the application, for the cameras that take both.
 	 */
+	manualAwb_ = camControls.count(controls::AwbEnable.id()) &&
+		     camControls.count(controls::ColourTemperature.id()) &&
+		     camControls.count(controls::ColourGains.id());
 	std::vector<uint8_t> availableAwbModes = {
 		ANDROID_CONTROL_AWB_MODE_AUTO,
 	};
+	if (manualAwb_) {
+		availableAwbModes.push_back(ANDROID_CONTROL_AWB_MODE_OFF);
+		for (const auto &[mode, temperature] : whiteBalanceModes)
+			availableAwbModes.push_back(mode);
+		for (int32_t key : { ANDROID_COLOR_CORRECTION_MODE,
+				     ANDROID_COLOR_CORRECTION_GAINS,
+				     ANDROID_COLOR_CORRECTION_TRANSFORM }) {
+			availableRequestKeys_.insert(key);
+			availableResultKeys_.insert(key);
+		}
+	}
 	staticMetadata_->addEntry(ANDROID_CONTROL_AWB_AVAILABLE_MODES,
 				  availableAwbModes);
 
+	const bool aeRegions = camControls.count(controls::draft::AeWindows.id());
 	std::vector<int32_t> availableMaxRegions = {
-		0, 0, afSupported_ ? 1 : 0,
+		aeRegions ? 1 : 0, 0, afSupported_ ? 1 : 0,
 	};
 	staticMetadata_->addEntry(ANDROID_CONTROL_MAX_REGIONS,
 				  availableMaxRegions);
+	if (aeRegions) {
+		availableRequestKeys_.insert(ANDROID_CONTROL_AE_REGIONS);
+		availableResultKeys_.insert(ANDROID_CONTROL_AE_REGIONS);
+	}
 
 	std::vector<uint8_t> sceneModesOverride = {
 		ANDROID_CONTROL_AE_MODE_ON,
@@ -1174,11 +1257,12 @@ int CameraCapabilities::initializeStaticMetadata()
 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_LOCK_AVAILABLE,
 				  aeLockAvailable);
 
-	uint8_t awbLockAvailable = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_FALSE;
+	uint8_t awbLockAvailable = manualAwb_ ? ANDROID_CONTROL_AWB_LOCK_AVAILABLE_TRUE :
+						ANDROID_CONTROL_AWB_LOCK_AVAILABLE_FALSE;
 	staticMetadata_->addEntry(ANDROID_CONTROL_AWB_LOCK_AVAILABLE,
 				  awbLockAvailable);
 
-	/* The control mode off means AE off here; white balance stays on */
+	/* The control mode off means that exposure and white balance are too */
 	std::vector<uint8_t> availableControlModes = {
 		ANDROID_CONTROL_MODE_AUTO,
 	};
@@ -1394,18 +1478,106 @@ int CameraCapabilities::initializeStaticMetadata()
 	staticMetadata_->addEntry(ANDROID_STATISTICS_INFO_MAX_FACE_COUNT,
 				  maxFaceCount);
 
+	/*
+	 * Lens shading: a camera whose correction can be turned off also tells
+	 * its map, in the metadata of every request.
+	 */
 	{
-		std::vector<uint8_t> data;
-		data.reserve(2);
-		const auto &infoMap = controlsInfo.find(&controls::draft::LensShadingMapMode);
-		if (infoMap != controlsInfo.end()) {
-			for (const auto &value : infoMap->second.values())
-				data.push_back(value.get<int32_t>());
-		} else {
-			data.push_back(ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_OFF);
+		const bool shading = controlsInfo.count(controls::LensShadingCorrectionEnable.id());
+		std::vector<uint8_t> mapModes = {
+			ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_OFF,
+		};
+		std::vector<uint8_t> modes = {
+			ANDROID_SHADING_MODE_FAST,
+			ANDROID_SHADING_MODE_HIGH_QUALITY,
+		};
+
+		if (shading) {
+			const int32_t mapSize[] = { kShadingMapWidth, kShadingMapHeight };
+
+			mapModes.push_back(ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_ON);
+			modes.push_back(ANDROID_SHADING_MODE_OFF);
+			staticMetadata_->addEntry(ANDROID_LENS_INFO_SHADING_MAP_SIZE, mapSize);
+			staticMetadata_->addEntry(ANDROID_SHADING_AVAILABLE_MODES, modes);
+			availableCharacteristicsKeys_.insert(ANDROID_LENS_INFO_SHADING_MAP_SIZE);
+			availableCharacteristicsKeys_.insert(ANDROID_SHADING_AVAILABLE_MODES);
+			availableRequestKeys_.insert(ANDROID_SHADING_MODE);
+			availableRequestKeys_.insert(ANDROID_STATISTICS_LENS_SHADING_MAP_MODE);
+			availableResultKeys_.insert(ANDROID_SHADING_MODE);
+			availableResultKeys_.insert(ANDROID_STATISTICS_LENS_SHADING_MAP);
 		}
 		staticMetadata_->addEntry(ANDROID_STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES,
-					  data);
+					  mapModes);
+		availableCharacteristicsKeys_.insert(
+			ANDROID_STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES);
+	}
+
+	/* Tone curves of the applications */
+	if (controlsInfo.count(controls::draft::ToneCurve.id())) {
+		const uint8_t modes[] = {
+			ANDROID_TONEMAP_MODE_CONTRAST_CURVE,
+			ANDROID_TONEMAP_MODE_FAST,
+			ANDROID_TONEMAP_MODE_HIGH_QUALITY,
+		};
+		const int32_t maxPoints = 128;
+
+		staticMetadata_->addEntry(ANDROID_TONEMAP_AVAILABLE_TONE_MAP_MODES, modes);
+		staticMetadata_->addEntry(ANDROID_TONEMAP_MAX_CURVE_POINTS, maxPoints);
+		availableCharacteristicsKeys_.insert(ANDROID_TONEMAP_AVAILABLE_TONE_MAP_MODES);
+		availableCharacteristicsKeys_.insert(ANDROID_TONEMAP_MAX_CURVE_POINTS);
+		for (int32_t key : { ANDROID_TONEMAP_MODE, ANDROID_TONEMAP_CURVE_RED,
+				     ANDROID_TONEMAP_CURVE_GREEN, ANDROID_TONEMAP_CURVE_BLUE }) {
+			availableRequestKeys_.insert(key);
+			availableResultKeys_.insert(key);
+		}
+	}
+
+	/* What it takes to develop the raw frames, beside the frames */
+	if (rawStreamAvailable_ && !config_.colours.empty()) {
+		const int32_t whiteLevel = 1023;
+		const std::vector<int32_t> blackLevel(4, config_.blackLevel);
+		const std::vector<float> identity = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+
+		staticMetadata_->addEntry(ANDROID_SENSOR_INFO_WHITE_LEVEL, whiteLevel);
+		staticMetadata_->addEntry(ANDROID_SENSOR_BLACK_LEVEL_PATTERN, blackLevel);
+		availableCharacteristicsKeys_.insert(ANDROID_SENSOR_INFO_WHITE_LEVEL);
+		availableCharacteristicsKeys_.insert(ANDROID_SENSOR_BLACK_LEVEL_PATTERN);
+
+		static constexpr uint32_t tags[2][4] = {
+			{ ANDROID_SENSOR_REFERENCE_ILLUMINANT1,
+			  ANDROID_SENSOR_COLOR_TRANSFORM1,
+			  ANDROID_SENSOR_FORWARD_MATRIX1,
+			  ANDROID_SENSOR_CALIBRATION_TRANSFORM1 },
+			{ ANDROID_SENSOR_REFERENCE_ILLUMINANT2,
+			  ANDROID_SENSOR_COLOR_TRANSFORM2,
+			  ANDROID_SENSOR_FORWARD_MATRIX2,
+			  ANDROID_SENSOR_CALIBRATION_TRANSFORM2 },
+		};
+		for (const auto &[i, colour] : utils::enumerate(config_.colours)) {
+			staticMetadata_->addEntry(tags[i][0], colour.illuminant);
+			staticMetadata_->addEntry(tags[i][1], rationals(colour.transform));
+			staticMetadata_->addEntry(tags[i][2], rationals(colour.forward));
+			staticMetadata_->addEntry(tags[i][3], rationals(identity));
+			for (uint32_t tag : tags[i])
+				availableCharacteristicsKeys_.insert(tag);
+		}
+
+		staticMetadata_->addEntry(ANDROID_SENSOR_MAX_ANALOG_SENSITIVITY,
+					  sensitivityRange[1]);
+		availableCharacteristicsKeys_.insert(ANDROID_SENSOR_MAX_ANALOG_SENSITIVITY);
+
+		availableResultKeys_.insert(ANDROID_SENSOR_NEUTRAL_COLOR_POINT);
+		if (config_.noise[0] > 0.0)
+			availableResultKeys_.insert(ANDROID_SENSOR_NOISE_PROFILE);
+	}
+
+	/* Bad pixels are replaced in the images, but there is no list of them */
+	{
+		const uint8_t mapModes[] = { ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE_OFF };
+		staticMetadata_->addEntry(ANDROID_STATISTICS_INFO_AVAILABLE_HOT_PIXEL_MAP_MODES,
+					  mapModes);
+		availableCharacteristicsKeys_.insert(
+			ANDROID_STATISTICS_INFO_AVAILABLE_HOT_PIXEL_MAP_MODES);
 	}
 
 	/* Sync static metadata. */
@@ -1425,7 +1597,7 @@ int CameraCapabilities::initializeStaticMetadata()
 				  flashAvailable);
 
 	/* A torch with more than one level gets a strength control */
-	auto [torchMax, torchDefault] = torchLevels(flashLed_);
+	auto [torchMax, torchDefault] = torchLevels(config_.flash);
 	if (torchMax > 1) {
 		int32_t max = torchMax;
 		int32_t def = torchDefault;
@@ -1447,7 +1619,7 @@ int CameraCapabilities::initializeStaticMetadata()
 
 	/* Lens static metadata. */
 	std::vector<float> lensApertures = {
-		2.53 / 100,
+		aperture(),
 	};
 	staticMetadata_->addEntry(ANDROID_LENS_INFO_AVAILABLE_APERTURES,
 				  lensApertures);
@@ -1468,7 +1640,7 @@ int CameraCapabilities::initializeStaticMetadata()
 	staticMetadata_->addEntry(ANDROID_LENS_FACING, lensFacing);
 
 	std::vector<float> lensFocalLengths = {
-		1,
+		focalLength(),
 	};
 	staticMetadata_->addEntry(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS,
 				  lensFocalLengths);
@@ -1563,7 +1735,8 @@ int CameraCapabilities::initializeStaticMetadata()
 		unsigned int fps =
 			static_cast<unsigned int>(floor(1e9 / entry.minFrameDurationNsec));
 
-		if (entry.androidFormat != HAL_PIXEL_FORMAT_BLOB && fps < 30)
+		if (entry.androidFormat != HAL_PIXEL_FORMAT_BLOB &&
+		    entry.androidFormat != HAL_PIXEL_FORMAT_RAW16 && fps < 30)
 			continue;
 
 		/*
@@ -1704,7 +1877,8 @@ int CameraCapabilities::initializeStaticMetadata()
 
 	std::vector<int64_t> availableStallDurations;
 	for (const auto &entry : streamConfigurations_) {
-		if (entry.androidFormat != HAL_PIXEL_FORMAT_BLOB)
+		if (entry.androidFormat != HAL_PIXEL_FORMAT_BLOB &&
+		    entry.androidFormat != HAL_PIXEL_FORMAT_RAW16)
 			continue;
 
 		availableStallDurations.push_back(entry.androidFormat);
@@ -1802,14 +1976,7 @@ PixelFormat CameraCapabilities::toPixelFormat(int format) const
  */
 bool CameraCapabilities::needConversion(int format) const
 {
-	auto it = conversionMap_.find(format);
-	if (it == conversionMap_.end()) {
-		LOG(HAL, Error) << "Requested format " << utils::hex(format)
-				<< " not supported for conversion";
-		return false;
-	}
-
-	return true;
+	return conversionMap_.find(format) != conversionMap_.end();
 }
 
 /*
@@ -1840,6 +2007,8 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateManual() cons
 	/* Manual exposure with sensible values to start from */
 	uint8_t aeMode = ANDROID_CONTROL_AE_MODE_OFF;
 	manualTemplate->updateEntry(ANDROID_CONTROL_AE_MODE, aeMode);
+	uint8_t captureIntent = ANDROID_CONTROL_CAPTURE_INTENT_MANUAL;
+	manualTemplate->updateEntry(ANDROID_CONTROL_CAPTURE_INTENT, captureIntent);
 	int64_t exposureTime = 10 * 1000 * 1000;
 	manualTemplate->addEntry(ANDROID_SENSOR_EXPOSURE_TIME, exposureTime);
 	int32_t sensitivity = 100;
@@ -1929,9 +2098,38 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplatePreview() con
 	requestTemplate->addEntry(ANDROID_STATISTICS_FACE_DETECT_MODE,
 				  faceDetectMode);
 
-	uint8_t noiseReduction = ANDROID_NOISE_REDUCTION_MODE_OFF;
+	uint8_t noiseReduction =
+		staticMetadata_->entryContains<uint8_t>(
+			ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
+			ANDROID_NOISE_REDUCTION_MODE_FAST)
+			? ANDROID_NOISE_REDUCTION_MODE_FAST
+			: ANDROID_NOISE_REDUCTION_MODE_OFF;
 	requestTemplate->addEntry(ANDROID_NOISE_REDUCTION_MODE,
 				  noiseReduction);
+
+	if (availableRequestKeys_.count(ANDROID_COLOR_CORRECTION_MODE)) {
+		uint8_t colourMode = ANDROID_COLOR_CORRECTION_MODE_FAST;
+		requestTemplate->addEntry(ANDROID_COLOR_CORRECTION_MODE, colourMode);
+	}
+
+	if (availableRequestKeys_.count(ANDROID_TONEMAP_MODE)) {
+		uint8_t tonemapMode = ANDROID_TONEMAP_MODE_FAST;
+		requestTemplate->addEntry(ANDROID_TONEMAP_MODE, tonemapMode);
+	}
+
+	if (availableRequestKeys_.count(ANDROID_SHADING_MODE)) {
+		uint8_t shadingMode = ANDROID_SHADING_MODE_FAST;
+		requestTemplate->addEntry(ANDROID_SHADING_MODE, shadingMode);
+		uint8_t mapMode = ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_OFF;
+		requestTemplate->addEntry(ANDROID_STATISTICS_LENS_SHADING_MAP_MODE, mapMode);
+	}
+
+	/* The whole frame, for the framework to apply its zoom ratio to */
+	found = staticMetadata_->getEntry(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE, &entry);
+	if (found && entry.count == 4) {
+		const int32_t crop[] = { 0, 0, entry.data.i32[2], entry.data.i32[3] };
+		requestTemplate->addEntry(ANDROID_SCALER_CROP_REGION, crop);
+	}
 
 	uint8_t aberrationMode = ANDROID_COLOR_CORRECTION_ABERRATION_MODE_OFF;
 	requestTemplate->addEntry(ANDROID_COLOR_CORRECTION_ABERRATION_MODE,
@@ -1944,8 +2142,11 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplatePreview() con
 	uint8_t controlMode = ANDROID_CONTROL_MODE_AUTO;
 	requestTemplate->addEntry(ANDROID_CONTROL_MODE, controlMode);
 
-	float lensAperture = 2.53 / 100;
+	float lensAperture = aperture();
 	requestTemplate->addEntry(ANDROID_LENS_APERTURE, lensAperture);
+
+	float lensFocalLength = focalLength();
+	requestTemplate->addEntry(ANDROID_LENS_FOCAL_LENGTH, lensFocalLength);
 
 	uint8_t opticalStabilization = ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
 	requestTemplate->addEntry(ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
@@ -1963,6 +2164,22 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateStill() const
 	std::unique_ptr<CameraMetadata> stillTemplate = requestTemplatePreview();
 	if (!stillTemplate)
 		return nullptr;
+
+	uint8_t captureIntent = ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE;
+	stillTemplate->updateEntry(ANDROID_CONTROL_CAPTURE_INTENT, captureIntent);
+
+	if (staticMetadata_->entryContains<uint8_t>(
+		    ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
+		    ANDROID_NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
+		uint8_t noiseReduction = ANDROID_NOISE_REDUCTION_MODE_HIGH_QUALITY;
+		stillTemplate->updateEntry(ANDROID_NOISE_REDUCTION_MODE, noiseReduction);
+	}
+
+	/* Raw frames need the map to be developed */
+	if (rawStreamAvailable_ && availableRequestKeys_.count(ANDROID_SHADING_MODE)) {
+		uint8_t mapMode = ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_ON;
+		stillTemplate->updateEntry(ANDROID_STATISTICS_LENS_SHADING_MAP_MODE, mapMode);
+	}
 
 	return stillTemplate;
 }
@@ -1987,6 +2204,9 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateVideo() const
 	 */
 	previewTemplate->updateEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
 				     entry.data.i32 + 2, 2);
+
+	uint8_t captureIntent = ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD;
+	previewTemplate->updateEntry(ANDROID_CONTROL_CAPTURE_INTENT, captureIntent);
 
 	if (afSupported_) {
 		uint8_t afMode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO;

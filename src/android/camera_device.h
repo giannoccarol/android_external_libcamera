@@ -100,6 +100,7 @@ private:
 	void notifyShutter(uint32_t frameNumber, uint64_t timestamp);
 	void notifyError(uint32_t frameNumber, camera3_stream_t *stream,
 			 camera3_error_msg_code code) const;
+	void processWhiteBalance(Camera3RequestDescriptor *descriptor);
 	int processControls(Camera3RequestDescriptor *descriptor);
 	void completeDescriptor(Camera3RequestDescriptor *descriptor)
 		LIBCAMERA_TSA_EXCLUDES(descriptorsMutex_);
@@ -148,4 +149,8 @@ private:
 	uint8_t aeMode_ = 1;
 	bool aeLock_ = false;
 	uint8_t controlMode_ = 1;
+	uint8_t awbMode_ = 1;
+	bool awbLock_ = false;
+	/* The tone curve of the application the camera has, empty for its own */
+	std::vector<float> toneCurve_;
 };

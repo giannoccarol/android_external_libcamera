@@ -20,6 +20,7 @@
 #include "libcamera/internal/formats.h"
 
 #include "jpeg/post_processor_jpeg.h"
+#include "yuv/post_processor_raw.h"
 #include "yuv/post_processor_yuv.h"
 
 #include "camera_buffer.h"
@@ -122,6 +123,13 @@ int CameraStream::configure()
 			postProcessor_ = std::make_unique<PostProcessorJpeg>(cameraDevice_);
 			break;
 
+		case formats::SBGGR16:
+		case formats::SGBRG16:
+		case formats::SGRBG16:
+		case formats::SRGGB16:
+			postProcessor_ = std::make_unique<PostProcessorRaw>();
+			break;
+
 		default:
 			LOG(HAL, Error) << "Unsupported format: " << outFormat;
 			return -EINVAL;
@@ -158,7 +166,7 @@ int CameraStream::configure()
 	if (type_ != Type::Direct) {
 		DmaBufAllocator::DmaBufAllocatorFlags heaps =
 			DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap;
-		if (needConversion_)
+		if (needConversion_ && camera3Stream_->format != HAL_PIXEL_FORMAT_RAW16)
 			heaps |= DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap;
 		auto heap = std::make_unique<DmaBufAllocator>(heaps);
 		if (heap->isValid())

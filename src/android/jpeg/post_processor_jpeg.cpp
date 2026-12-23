@@ -157,7 +157,8 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
 	exif.setFlash(Exif::Flash::FlashNotPresent);
 	exif.setWhiteBalance(Exif::WhiteBalance::Auto);
 
-	exif.setFocalLength(1.0);
+	ret = resultMetadata->getEntry(ANDROID_LENS_FOCAL_LENGTH, &entry);
+	exif.setFocalLength(ret ? *entry.data.f : 1.0);
 
 	ret = requestMetadata.getEntry(ANDROID_JPEG_GPS_TIMESTAMP, &entry);
 	if (ret) {

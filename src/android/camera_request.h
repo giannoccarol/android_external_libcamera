@@ -81,6 +81,9 @@ public:
 	uint8_t aeMode_ = 1;
 	bool aeLock_ = false;
 	uint8_t controlMode_ = 1;
+	/* Android white balance mode and lock in effect for this request */
+	uint8_t awbMode_ = 1;
+	bool awbLock_ = false;
 	std::unique_ptr<libcamera::Request> request_;
 	std::unique_ptr<CameraMetadata> resultMetadata_;
 

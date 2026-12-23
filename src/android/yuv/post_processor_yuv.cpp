@@ -117,11 +117,11 @@ void PostProcessorYuv::process(Camera3RequestDescriptor::StreamBuffer *streamBuf
 			break;
 		}
 
-		ret = libyuv::NV12Scale(sourceMapped.planes()[0].data(),
+		ret = libyuv::NV12Scale(sourceMapped.planes()[0].data() + cropOffset_,
 					sourceStride_[0],
-					sourceMapped.planes()[1].data(),
+					sourceMapped.planes()[1].data() + cropOffsetChroma_,
 					sourceStride_[1],
-					sourceSize_.width, sourceSize_.height,
+					cropSize_.width, cropSize_.height,
 					destination->plane(0).data(),
 					destination->stride(0),
 					destination->plane(1).data(),
@@ -245,11 +245,18 @@ void PostProcessorYuv::calculateLengths(const StreamConfiguration &inCfg,
 								  destinationStride_[i]);
 	}
 
+	/* The largest centered area of the source with the shape of the output */
+	cropSize_ = sourceSize_.boundedToAspectRatio(destinationSize_);
+	Point topLeft = cropSize_.centeredTo(Rectangle(sourceSize_).center()).topLeft();
+
 	if (sourceFormat_ == formats::XRGB8888) {
-		cropSize_ = sourceSize_.boundedToAspectRatio(destinationSize_);
-		const Point topLeft = cropSize_.centeredTo(Rectangle(sourceSize_).center()).topLeft();
 		cropOffset_ = topLeft.y * sourceStride_[0] + topLeft.x * 4;
 		if (cropSize_ != destinationSize_)
 			scaled_.resize(destinationSize_.width * destinationSize_.height * 4);
+	} else if (sourceFormat_ == formats::NV12) {
+		cropSize_.alignDownTo(2, 2);
+		topLeft = { topLeft.x & ~1, topLeft.y & ~1 };
+		cropOffset_ = topLeft.y * sourceStride_[0] + topLeft.x;
+		cropOffsetChroma_ = topLeft.y / 2 * sourceStride_[1] + topLeft.x;
 	}
 }

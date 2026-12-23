@@ -172,6 +172,57 @@ void sortCamera3StreamConfigs(std::vector<Camera3StreamConfig> &unsortedConfigs,
 }
 
 /*
+ * Make room for the streams a camera can't produce: the smallest YUV stream is
+ * scaled down in software from the smallest of the others that covers it, the
+ * viewfinder as a rule. The streams of JPEG and of the video encoder are left
+ * alone.
+ */
+bool deriveSmallestStreamConfig(std::vector<Camera3StreamConfig> &streamConfigs)
+{
+	auto area = [](const Camera3StreamConfig &config) {
+		return config.config.size.width * config.config.size.height;
+	};
+	auto isViewOrYuv = [](const Camera3StreamConfig &config) {
+		return std::none_of(config.streams.begin(), config.streams.end(),
+				    [](const auto &stream) {
+					    return stream.stream->format == HAL_PIXEL_FORMAT_BLOB ||
+						   stream.stream->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER;
+				    });
+	};
+
+	auto smallest = streamConfigs.end();
+	for (auto it = streamConfigs.begin(); it != streamConfigs.end(); ++it) {
+		if (isViewOrYuv(*it) &&
+		    (smallest == streamConfigs.end() || area(*it) < area(*smallest)))
+			smallest = it;
+	}
+	if (smallest == streamConfigs.end())
+		return false;
+
+	auto source = streamConfigs.end();
+	for (auto it = streamConfigs.begin(); it != streamConfigs.end(); ++it) {
+		if (it == smallest || !isViewOrYuv(*it) ||
+		    it->config.pixelFormat != smallest->config.pixelFormat ||
+		    it->config.size.width < smallest->config.size.width ||
+		    it->config.size.height < smallest->config.size.height)
+			continue;
+		if (source == streamConfigs.end() || area(*it) < area(*source))
+			source = it;
+	}
+	if (source == streamConfigs.end())
+		return false;
+
+	source->streams[0].stream->usage |= GRALLOC_USAGE_SW_READ_OFTEN;
+	for (const auto &stream : smallest->streams) {
+		stream.stream->usage |= GRALLOC_USAGE_SW_WRITE_OFTEN;
+		source->streams.push_back({ stream.stream, CameraStream::Type::Mapped });
+	}
+
+	streamConfigs.erase(smallest);
+	return true;
+}
+
+/*
  * Derive all streams from the largest one, for cameras that produce a single
  * processed stream. A JPEG stream needs a source of its own size.
  */
@@ -210,6 +261,41 @@ bool deriveCamera3StreamConfigs(std::vector<Camera3StreamConfig> &streamConfigs)
 
 	streamConfigs = { std::move(derived) };
 	return true;
+}
+
+/*
+ * The tone curves of a request, one for each colour as a list of inputs and
+ * outputs, for the ToneCurve control: outputs only, at evenly spaced inputs.
+ */
+std::vector<float> toneCurve(const CameraMetadata &settings)
+{
+	constexpr unsigned int kPoints = 513;
+	std::vector<float> curve;
+	curve.reserve(3 * kPoints);
+
+	for (uint32_t tag : { ANDROID_TONEMAP_CURVE_RED, ANDROID_TONEMAP_CURVE_GREEN,
+			      ANDROID_TONEMAP_CURVE_BLUE }) {
+		camera_metadata_ro_entry_t entry;
+		if (!settings.getEntry(tag, &entry) || entry.count < 4)
+			return {};
+
+		const float *points = entry.data.f;
+		const size_t last = entry.count / 2 - 1;
+		size_t i = 0;
+		for (unsigned int k = 0; k < kPoints; k++) {
+			const float in = static_cast<float>(k) / (kPoints - 1);
+			while (i + 1 < last && points[2 * i + 2] <= in)
+				i++;
+
+			const float width = points[2 * i + 2] - points[2 * i];
+			const float t = width > 0.0f
+					      ? std::clamp((in - points[2 * i]) / width, 0.0f, 1.0f)
+					      : 1.0f;
+			curve.push_back(std::lerp(points[2 * i + 1], points[2 * i + 3], t));
+		}
+	}
+
+	return curve;
 }
 
 const char *rotationToString(int rotation)
@@ -429,7 +515,8 @@ int CameraDevice::initialize(const CameraConfigData *cameraConfigData)
 		flashLed_ = cameraConfigData->flash;
 
 	return capabilities_.initialize(camera_, orientation_, facing_,
-					flashLed_);
+					cameraConfigData ? *cameraConfigData
+							 : CameraConfigData{});
 }
 
 /*
@@ -583,6 +670,9 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 	/* Before any configuration attempt, stop the camera. */
 	stop();
 
+	/* It forgets the curve when it is configured */
+	toneCurve_.clear();
+
 	if (stream_list->num_streams == 0) {
 		LOG(HAL, Error) << "No streams in configuration";
 		return -EINVAL;
@@ -728,8 +818,10 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 		}
 
 		CameraStream::Type type = CameraStream::Type::Direct;
-		if (capabilities_.needConversion(stream->format))
+		if (capabilities_.needConversion(stream->format)) {
 			type = CameraStream::Type::Internal;
+			stream->usage |= GRALLOC_USAGE_SW_WRITE_OFTEN;
+		}
 
 		Camera3StreamConfig streamConfig;
 		streamConfig.streams = { { stream, type } };
@@ -752,10 +844,12 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 
 			/*
 			 * \todo The PixelFormat must also be compatible with
-			 * the encoder.
+			 * the encoder: raw frames aren't.
 			 */
 			if (cfg.size.width != jpegStream->width ||
-			    cfg.size.height != jpegStream->height)
+			    cfg.size.height != jpegStream->height ||
+			    PixelFormatInfo::info(cfg.pixelFormat).colourEncoding ==
+				    PixelFormatInfo::ColourEncodingRAW)
 				continue;
 
 			LOG(HAL, Info)
@@ -807,7 +901,7 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 		streamConfigs[index].streams.push_back({ jpegStream, type });
 	}
 
-	if (streamConfigs.size() > 1) {
+	while (streamConfigs.size() > 1) {
 		std::unique_ptr<CameraConfiguration> test = camera_->generateConfiguration();
 		for (const Camera3StreamConfig &streamConfig : streamConfigs)
 			test->addConfiguration(streamConfig.config);
@@ -815,7 +909,9 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 		/*
 		 * A camera that can only produce fewer streams than requested
 		 * may either reject the configuration or adjust it by dropping
-		 * or resizing streams. Either way, derive them from one.
+		 * or resizing streams. If it only drops some, derive the
+		 * smallest ones until the others fit. Otherwise derive them all
+		 * from one.
 		 */
 		CameraConfiguration::Status status = test->validate();
 		bool unusable = status == CameraConfiguration::Invalid ||
@@ -823,9 +919,19 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 		for (unsigned int i = 0; !unusable && i < test->size(); i++)
 			unusable = test->at(i).size != streamConfigs[i].config.size ||
 				   test->at(i).pixelFormat != streamConfigs[i].config.pixelFormat;
+		if (!unusable)
+			break;
 
-		if (unusable && deriveCamera3StreamConfigs(streamConfigs))
+		if (status != CameraConfiguration::Invalid && test->size() > 1 &&
+		    test->size() < streamConfigs.size() &&
+		    deriveSmallestStreamConfig(streamConfigs)) {
+			LOG(HAL, Info) << "Scaling a stream down from another one";
+			continue;
+		}
+
+		if (deriveCamera3StreamConfigs(streamConfigs))
 			LOG(HAL, Info) << "Deriving all streams from one";
+		break;
 	}
 
 	sortCamera3StreamConfigs(streamConfigs, jpegStream);
@@ -1034,6 +1140,61 @@ CameraDevice::createFrameBuffer(const buffer_handle_t camera3buffer,
 	return std::make_unique<HALFrameBuffer>(planes, camera3buffer);
 }
 
+/*
+ * White balance: automatic, held where it is, for a light of a known colour,
+ * or the gains and the matrix of the application.
+ */
+void CameraDevice::processWhiteBalance(Camera3RequestDescriptor *descriptor)
+{
+	const CameraMetadata &settings = descriptor->settings_;
+	ControlList &controls = descriptor->request_->controls();
+	camera_metadata_ro_entry_t entry;
+
+	if (settings.getEntry(ANDROID_CONTROL_AWB_MODE, &entry))
+		awbMode_ = entry.data.u8[0];
+	if (settings.getEntry(ANDROID_CONTROL_AWB_LOCK, &entry))
+		awbLock_ = entry.data.u8[0] == ANDROID_CONTROL_AWB_LOCK_ON;
+
+	descriptor->awbMode_ = awbMode_;
+	descriptor->awbLock_ = awbLock_;
+
+	if (controlMode_ != ANDROID_CONTROL_MODE_OFF &&
+	    awbMode_ != ANDROID_CONTROL_AWB_MODE_OFF) {
+		const int32_t temperature =
+			CameraCapabilities::whiteBalanceTemperature(awbMode_);
+
+		controls.set(controls::AwbEnable, !temperature && !awbLock_);
+		if (temperature)
+			controls.set(controls::ColourTemperature, temperature);
+		return;
+	}
+
+	controls.set(controls::AwbEnable, false);
+
+	if (!settings.getEntry(ANDROID_COLOR_CORRECTION_MODE, &entry) ||
+	    entry.data.u8[0] != ANDROID_COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+		return;
+
+	if (settings.getEntry(ANDROID_COLOR_CORRECTION_GAINS, &entry) && entry.count == 4) {
+		/* Red, the two greens, blue */
+		const float *gains = entry.data.f;
+		const float green = (gains[1] + gains[2]) / 2;
+		if (gains[0] > 0.0f && green > 0.0f && gains[3] > 0.0f)
+			controls.set(controls::ColourGains,
+				     { gains[0] / green, gains[3] / green });
+	}
+
+	if (settings.getEntry(ANDROID_COLOR_CORRECTION_TRANSFORM, &entry) && entry.count == 9) {
+		std::array<float, 9> matrix;
+		for (const auto &[i, v] : utils::enumerate(matrix)) {
+			const camera_metadata_rational_t &r = entry.data.r[i];
+			v = r.denominator ? static_cast<float>(r.numerator) / r.denominator : 0.0f;
+		}
+		controls.set(controls::ColourCorrectionMatrix,
+			     libcamera::Span<const float, 9>(matrix));
+	}
+}
+
 int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 {
 	const CameraMetadata &settings = descriptor->settings_;
@@ -1108,6 +1269,60 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 		descriptor->aeMode_ = aeMode_;
 		descriptor->aeLock_ = aeLock_;
 		descriptor->controlMode_ = controlMode_;
+	}
+
+	const ControlInfoMap &supported = camera_->controls();
+
+	if (supported.count(controls::draft::StillCapture.id()) &&
+	    settings.getEntry(ANDROID_CONTROL_CAPTURE_INTENT, &entry))
+		controls.set(controls::draft::StillCapture,
+			     entry.data.u8[0] == ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE);
+
+	if (supported.count(controls::ExposureValue.id()) &&
+	    settings.getEntry(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &entry))
+		controls.set(controls::ExposureValue,
+			     static_cast<float>(entry.data.i32[0]) /
+				     CameraCapabilities::kCompensationSteps);
+
+	if (supported.count(controls::draft::AeWindows.id())) {
+		std::array<Rectangle, 1> windows;
+		if (settings.getEntry(ANDROID_CONTROL_AE_REGIONS, &entry) &&
+		    entry.count >= 5 && entry.data.i32[4] > 0) {
+			const int32_t *r = entry.data.i32;
+			windows[0] = { r[0], r[1],
+				       static_cast<unsigned int>(std::max(r[2] - r[0], 1)),
+				       static_cast<unsigned int>(std::max(r[3] - r[1], 1)) };
+		}
+		controls.set(controls::draft::AeWindows,
+			     libcamera::Span<const Rectangle>(windows));
+	}
+
+	if (capabilities_.manualWhiteBalance())
+		processWhiteBalance(descriptor);
+
+	if (supported.count(controls::draft::NoiseReductionMode.id()) &&
+	    settings.getEntry(ANDROID_NOISE_REDUCTION_MODE, &entry))
+		controls.set(controls::draft::NoiseReductionMode,
+			     std::min<int32_t>(entry.data.u8[0],
+					       controls::draft::NoiseReductionModeHighQuality));
+
+	if (supported.count(controls::LensShadingCorrectionEnable.id()) &&
+	    settings.getEntry(ANDROID_SHADING_MODE, &entry))
+		controls.set(controls::LensShadingCorrectionEnable,
+			     entry.data.u8[0] != ANDROID_SHADING_MODE_OFF);
+
+	if (supported.count(controls::draft::ToneCurve.id()) &&
+	    settings.getEntry(ANDROID_TONEMAP_MODE, &entry)) {
+		std::vector<float> curve;
+		if (entry.data.u8[0] == ANDROID_TONEMAP_MODE_CONTRAST_CURVE)
+			curve = toneCurve(settings);
+
+		/* The camera keeps the last one */
+		if (curve != toneCurve_) {
+			controls.set(controls::draft::ToneCurve,
+				     libcamera::Span<const float>(curve));
+			toneCurve_ = std::move(curve);
+		}
 	}
 
 	if (settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry)) {
@@ -1851,7 +2066,7 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 	 * Total bytes for JPEG metadata: 82
 	 */
 	std::unique_ptr<CameraMetadata> resultMetadata =
-		std::make_unique<CameraMetadata>(92, 200);
+		std::make_unique<CameraMetadata>(110, 6000);
 	if (!resultMetadata->isValid()) {
 		LOG(HAL, Error) << "Failed to allocate result metadata";
 		return nullptr;
@@ -1867,12 +2082,26 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 	resultMetadata->addEntry(ANDROID_COLOR_CORRECTION_ABERRATION_MODE,
 				 value);
 
-	value = ANDROID_CONTROL_AE_ANTIBANDING_MODE_OFF;
-	resultMetadata->addEntry(ANDROID_CONTROL_AE_ANTIBANDING_MODE, value);
+	/* The settings the camera follows, as they were asked for */
+	auto echo = [&](uint32_t tag, uint8_t fallback) {
+		value = settings.getEntry(tag, &entry) ? *entry.data.u8 : fallback;
+		resultMetadata->addEntry(tag, value);
+		return value;
+	};
 
+	echo(ANDROID_CONTROL_AE_ANTIBANDING_MODE, ANDROID_CONTROL_AE_ANTIBANDING_MODE_AUTO);
+
+	const ControlInfoMap &supported = camera_->controls();
 	int32_t value32 = 0;
+	if (supported.count(controls::ExposureValue.id()) &&
+	    settings.getEntry(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &entry))
+		value32 = *entry.data.i32;
 	resultMetadata->addEntry(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
 				 value32);
+
+	if (supported.count(controls::draft::AeWindows.id()) &&
+	    settings.getEntry(ANDROID_CONTROL_AE_REGIONS, &entry))
+		resultMetadata->addEntry(ANDROID_CONTROL_AE_REGIONS, entry.data.i32, entry.count);
 
 	value = descriptor.aeLock_ ? ANDROID_CONTROL_AE_LOCK_ON :
 				     ANDROID_CONTROL_AE_LOCK_OFF;
@@ -1970,17 +2199,50 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 	if (lensPosition)
 		resultMetadata->addEntry(ANDROID_LENS_FOCUS_DISTANCE, *lensPosition);
 
-	value = ANDROID_CONTROL_AWB_MODE_AUTO;
+	value = descriptor.awbMode_;
 	resultMetadata->addEntry(ANDROID_CONTROL_AWB_MODE, value);
 
-	value = ANDROID_CONTROL_AWB_LOCK_OFF;
+	value = descriptor.awbLock_ ? ANDROID_CONTROL_AWB_LOCK_ON :
+				      ANDROID_CONTROL_AWB_LOCK_OFF;
 	resultMetadata->addEntry(ANDROID_CONTROL_AWB_LOCK, value);
 
-	value = ANDROID_CONTROL_AWB_STATE_CONVERGED;
+	if (descriptor.controlMode_ == ANDROID_CONTROL_MODE_OFF ||
+	    descriptor.awbMode_ != ANDROID_CONTROL_AWB_MODE_AUTO)
+		value = ANDROID_CONTROL_AWB_STATE_INACTIVE;
+	else if (descriptor.awbLock_)
+		value = ANDROID_CONTROL_AWB_STATE_LOCKED;
+	else
+		value = ANDROID_CONTROL_AWB_STATE_CONVERGED;
 	resultMetadata->addEntry(ANDROID_CONTROL_AWB_STATE, value);
 
-	value = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
-	resultMetadata->addEntry(ANDROID_CONTROL_CAPTURE_INTENT, value);
+	/* What the white balance is and what it makes of the colours */
+	const auto &colourGains = metadata.get(controls::ColourGains);
+	const auto &colourMatrix = metadata.get(controls::ColourCorrectionMatrix);
+	if (capabilities_.manualWhiteBalance() && colourGains && colourMatrix) {
+		echo(ANDROID_COLOR_CORRECTION_MODE, ANDROID_COLOR_CORRECTION_MODE_FAST);
+
+		const float gains[] = { (*colourGains)[0], 1.0f, 1.0f, (*colourGains)[1] };
+		resultMetadata->addEntry(ANDROID_COLOR_CORRECTION_GAINS, gains);
+
+		constexpr int32_t denominator = 10000;
+		std::vector<camera_metadata_rational_t> matrix;
+		for (float v : *colourMatrix)
+			matrix.push_back({ static_cast<int32_t>(std::lround(v * denominator)),
+					   denominator });
+		resultMetadata->addEntry(ANDROID_COLOR_CORRECTION_TRANSFORM, matrix);
+
+		/* White as the sensor sees it, the brightest colour at one */
+		const float red = 1.0f / std::max(gains[0], 0.01f);
+		const float blue = 1.0f / std::max(gains[3], 0.01f);
+		const float brightest = std::max({ red, 1.0f, blue });
+		std::vector<camera_metadata_rational_t> neutral;
+		for (float v : { red, 1.0f, blue })
+			neutral.push_back({ static_cast<int32_t>(std::lround(v / brightest * denominator)),
+					    denominator });
+		resultMetadata->addEntry(ANDROID_SENSOR_NEUTRAL_COLOR_POINT, neutral);
+	}
+
+	echo(ANDROID_CONTROL_CAPTURE_INTENT, ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW);
 
 	value = ANDROID_CONTROL_EFFECT_MODE_OFF;
 	resultMetadata->addEntry(ANDROID_CONTROL_EFFECT_MODE, value);
@@ -2000,11 +2262,8 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 	value = ANDROID_FLASH_STATE_UNAVAILABLE;
 	resultMetadata->addEntry(ANDROID_FLASH_STATE, value);
 
-	if (settings.getEntry(ANDROID_LENS_APERTURE, &entry))
-		resultMetadata->addEntry(ANDROID_LENS_APERTURE, entry.data.f, 1);
-
-	float focal_length = 1.0;
-	resultMetadata->addEntry(ANDROID_LENS_FOCAL_LENGTH, focal_length);
+	resultMetadata->addEntry(ANDROID_LENS_APERTURE, capabilities_.aperture());
+	resultMetadata->addEntry(ANDROID_LENS_FOCAL_LENGTH, capabilities_.focalLength());
 
 	value = afState && *afState == controls::AfStateScanning
 			? (uint8_t)ANDROID_LENS_STATE_MOVING
@@ -2022,9 +2281,28 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 		resultMetadata->addEntry(ANDROID_STATISTICS_FACE_DETECT_MODE,
 					 entry.data.u8, 1);
 
-	value = ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_OFF;
-	resultMetadata->addEntry(ANDROID_STATISTICS_LENS_SHADING_MAP_MODE,
-				 value);
+	const auto &shadingMap = metadata.get(controls::draft::LensShadingMap);
+	if (shadingMap && !shadingMap->empty()) {
+		echo(ANDROID_SHADING_MODE, ANDROID_SHADING_MODE_FAST);
+		if (echo(ANDROID_STATISTICS_LENS_SHADING_MAP_MODE,
+			 ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_OFF) ==
+		    ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_ON)
+			resultMetadata->addEntry(ANDROID_STATISTICS_LENS_SHADING_MAP,
+						 shadingMap->data(), shadingMap->size());
+	} else {
+		value = ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_OFF;
+		resultMetadata->addEntry(ANDROID_STATISTICS_LENS_SHADING_MAP_MODE, value);
+	}
+
+	if (supported.count(controls::draft::ToneCurve.id()) &&
+	    echo(ANDROID_TONEMAP_MODE, ANDROID_TONEMAP_MODE_FAST) ==
+		    ANDROID_TONEMAP_MODE_CONTRAST_CURVE) {
+		for (uint32_t tag : { ANDROID_TONEMAP_CURVE_RED, ANDROID_TONEMAP_CURVE_GREEN,
+				      ANDROID_TONEMAP_CURVE_BLUE }) {
+			if (settings.getEntry(tag, &entry))
+				resultMetadata->addEntry(tag, entry.data.f, entry.count);
+		}
+	}
 
 	value = ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE_OFF;
 	resultMetadata->addEntry(ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE, value);
@@ -2032,8 +2310,12 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 	value = ANDROID_STATISTICS_SCENE_FLICKER_NONE;
 	resultMetadata->addEntry(ANDROID_STATISTICS_SCENE_FLICKER, value);
 
-	value = ANDROID_NOISE_REDUCTION_MODE_OFF;
-	resultMetadata->addEntry(ANDROID_NOISE_REDUCTION_MODE, value);
+	if (supported.count(controls::draft::NoiseReductionMode.id())) {
+		echo(ANDROID_NOISE_REDUCTION_MODE, ANDROID_NOISE_REDUCTION_MODE_FAST);
+	} else {
+		value = ANDROID_NOISE_REDUCTION_MODE_OFF;
+		resultMetadata->addEntry(ANDROID_NOISE_REDUCTION_MODE, value);
+	}
 
 	value = ANDROID_DISTORTION_CORRECTION_MODE_OFF;
 	resultMetadata->addEntry(ANDROID_DISTORTION_CORRECTION_MODE, value);
@@ -2064,6 +2346,22 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 		float gain = *analogueGain * (digitalGain ? *digitalGain : 1.0f);
 		int32_t sensitivity = std::lround(gain * 100.0f);
 		resultMetadata->addEntry(ANDROID_SENSOR_SENSITIVITY, sensitivity);
+
+		/* All of the gain is in the sensitivity */
+		const int32_t boost = 100;
+		resultMetadata->addEntry(ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST, boost);
+
+		/* Variance of the raw frames, in proportion to the signal and fixed */
+		const std::array<double, 3> &noise = capabilities_.noise();
+		if (noise[0] > 0.0) {
+			std::vector<double> profile;
+			for (unsigned int i = 0; i < 4; i++) {
+				profile.push_back(noise[0] * *analogueGain);
+				profile.push_back(noise[1] * *analogueGain * *analogueGain +
+						  noise[2]);
+			}
+			resultMetadata->addEntry(ANDROID_SENSOR_NOISE_PROFILE, profile);
+		}
 	}
 
 	const auto &frameDuration = metadata.get(controls::FrameDuration);

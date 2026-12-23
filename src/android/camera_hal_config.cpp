@@ -6,6 +6,7 @@
  */
 #include "camera_hal_config.h"
 
+#include <algorithm>
 #include <stdlib.h>
 #include <string>
 
@@ -33,6 +34,7 @@ private:
 	int parseCameraConfigData(const std::string &cameraId, const ValueNode &);
 	int parseLocation(const ValueNode &, CameraConfigData &cameraConfigData);
 	int parseRotation(const ValueNode &, CameraConfigData &cameraConfigData);
+	int parseColours(const ValueNode &, CameraConfigData &cameraConfigData);
 
 	std::map<std::string, CameraConfigData> *cameras_;
 };
@@ -110,6 +112,40 @@ int CameraHalConfig::Private::parseCameraConfigData(const std::string &cameraId,
 	if (cameraObject.contains("flash"))
 		cameraConfigData.flash =
 			cameraObject["flash"].get<std::string>("");
+
+	/* Parse the optional properties of the lens and of the raw frames */
+	cameraConfigData.focalLength = cameraObject["focalLength"].get<float>(0.0f);
+	cameraConfigData.aperture = cameraObject["aperture"].get<float>(0.0f);
+	cameraConfigData.blackLevel = cameraObject["blackLevel"].get<int32_t>(0);
+
+	const auto noise = cameraObject["noise"].get<std::vector<double>>();
+	if (noise) {
+		if (noise->size() != cameraConfigData.noise.size())
+			return -EINVAL;
+		std::copy(noise->begin(), noise->end(), cameraConfigData.noise.begin());
+	}
+
+	return parseColours(cameraObject, cameraConfigData);
+}
+
+int CameraHalConfig::Private::parseColours(const ValueNode &cameraObject,
+					   CameraConfigData &cameraConfigData)
+{
+	for (const auto &node : cameraObject["colours"].asList()) {
+		const auto transform = node["transform"].get<std::vector<float>>();
+		const auto forward = node["forward"].get<std::vector<float>>();
+		CameraColourData colour;
+
+		if (!transform || transform->size() != colour.transform.size() ||
+		    !forward || forward->size() != colour.forward.size() ||
+		    cameraConfigData.colours.size() == 2)
+			return -EINVAL;
+
+		colour.illuminant = node["illuminant"].get<uint8_t>(0);
+		std::copy(transform->begin(), transform->end(), colour.transform.begin());
+		std::copy(forward->begin(), forward->end(), colour.forward.begin());
+		cameraConfigData.colours.push_back(colour);
+	}
 
 	return 0;
 }
