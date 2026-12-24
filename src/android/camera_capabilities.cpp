@@ -1813,8 +1813,14 @@ int CameraCapabilities::initializeStaticMetadata()
 	 * where the exposure is already at the longest the tuning allows.
 	 */
 	const int32_t previewMinFps = std::min(std::max(minFps, 15), maxYUVFps);
+	/*
+	 * A sensor mode that reaches a bit more than 30 fps is one for 30: on a
+	 * display of 60 Hz the rates between them stutter, and a session faster
+	 * than 30 fps takes more buffers, each a frame of delay.
+	 */
+	const int32_t previewMaxFps = maxYUVFps < 60 ? std::min(maxYUVFps, 30) : maxYUVFps;
 	std::vector<std::pair<int32_t, int32_t>> fpsRanges = {
-		{ previewMinFps, maxYUVFps }, { maxYUVFps, maxYUVFps },
+		{ previewMinFps, previewMaxFps }, { previewMaxFps, previewMaxFps },
 	};
 	auto addRange = [&](int32_t min, int32_t max) {
 		if (std::find(fpsRanges.begin(), fpsRanges.end(),
