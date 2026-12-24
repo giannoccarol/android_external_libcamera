@@ -70,6 +70,7 @@ public:
 
 	void setFocalLength(float length);
 	void setExposureTime(uint64_t nsec);
+	void setExposureBias(int32_t numerator, int32_t denominator);
 	void setAperture(float size);
 	void setISO(uint16_t iso);
 	void setFlash(Flash flash);

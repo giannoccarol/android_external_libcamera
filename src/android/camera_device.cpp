@@ -13,6 +13,9 @@
 #include <fstream>
 #include <set>
 #include <sys/mman.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #include <unistd.h>
 #include <vector>
 
@@ -390,7 +393,18 @@ CameraDevice::CameraDevice(unsigned int id, std::shared_ptr<Camera> camera)
 	maker_ = "libcamera";
 	model_ = "cameraModel";
 
-	/* \todo Support getting properties on Android */
+#ifdef __ANDROID__
+	/* Written in the Exif data of the pictures */
+	char value[PROP_VALUE_MAX];
+
+	if (__system_property_get("ro.product.manufacturer", value) > 0)
+		maker_ = value;
+	if (__system_property_get("ro.product.model", value) > 0)
+		model_ = value;
+
+	return;
+#endif
+
 	std::ifstream fstream("/var/cache/camera/camera.prop");
 	if (!fstream.is_open())
 		return;

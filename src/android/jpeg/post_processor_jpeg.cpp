@@ -147,15 +147,41 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
 
 	ret = resultMetadata->getEntry(ANDROID_SENSOR_EXPOSURE_TIME, &entry);
 	exif.setExposureTime(ret ? *entry.data.i64 : 0);
-	ret = requestMetadata.getEntry(ANDROID_LENS_APERTURE, &entry);
+	ret = resultMetadata->getEntry(ANDROID_LENS_APERTURE, &entry);
 	if (ret)
 		exif.setAperture(*entry.data.f);
+
+	ret = requestMetadata.getEntry(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &entry);
+	const int32_t compensation = ret ? *entry.data.i32 : 0;
+	ret = cameraDevice_->capabilities()->staticMetadata()->getEntry(
+		ANDROID_CONTROL_AE_COMPENSATION_STEP, &entry);
+	if (ret)
+		exif.setExposureBias(compensation * entry.data.r->numerator,
+				     entry.data.r->denominator);
 
 	ret = resultMetadata->getEntry(ANDROID_SENSOR_SENSITIVITY, &entry);
 	exif.setISO(ret ? *entry.data.i32 : 100);
 
-	exif.setFlash(Exif::Flash::FlashNotPresent);
-	exif.setWhiteBalance(Exif::WhiteBalance::Auto);
+	int flash = Exif::Flash::FlashNotPresent;
+	ret = resultMetadata->getEntry(ANDROID_FLASH_STATE, &entry);
+	if (ret && *entry.data.u8 != ANDROID_FLASH_STATE_UNAVAILABLE) {
+		const bool fired = *entry.data.u8 == ANDROID_FLASH_STATE_FIRED;
+
+		ret = requestMetadata.getEntry(ANDROID_CONTROL_AE_MODE, &entry);
+		if (ret && *entry.data.u8 == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH)
+			flash = Exif::Flash::ModeAuto;
+		else
+			flash = fired ? Exif::Flash::ModeCompulsoryFiring
+				      : Exif::Flash::ModeCompulsorySuppression;
+		if (fired)
+			flash |= Exif::Flash::Fired;
+	}
+	exif.setFlash(static_cast<Exif::Flash>(flash));
+
+	ret = requestMetadata.getEntry(ANDROID_CONTROL_AWB_MODE, &entry);
+	exif.setWhiteBalance(!ret || *entry.data.u8 == ANDROID_CONTROL_AWB_MODE_AUTO
+				     ? Exif::WhiteBalance::Auto
+				     : Exif::WhiteBalance::Manual);
 
 	ret = resultMetadata->getEntry(ANDROID_LENS_FOCAL_LENGTH, &entry);
 	exif.setFocalLength(ret ? *entry.data.f : 1.0);

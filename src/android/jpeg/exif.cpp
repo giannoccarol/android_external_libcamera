@@ -453,6 +453,17 @@ void Exif::setExposureTime(uint64_t nsec)
 	setRational(EXIF_IFD_EXIF, EXIF_TAG_EXPOSURE_TIME, rational);
 }
 
+void Exif::setExposureBias(int32_t numerator, int32_t denominator)
+{
+	ExifEntry *entry = createEntry(EXIF_IFD_EXIF, EXIF_TAG_EXPOSURE_BIAS_VALUE,
+				       EXIF_FORMAT_SRATIONAL, 1, sizeof(ExifSRational));
+	if (!entry)
+		return;
+
+	exif_set_srational(entry->data, order_, { numerator, denominator });
+	exif_entry_unref(entry);
+}
+
 void Exif::setAperture(float size)
 {
 	ExifRational rational = { static_cast<ExifLong>(size * 10000), 10000 };
