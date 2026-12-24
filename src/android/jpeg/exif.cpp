@@ -75,6 +75,9 @@ Exif::Exif()
 
 	/* Create the mandatory EXIF fields with default data. */
 	exif_data_fix(data_);
+
+	/* The default for the colours is "uncalibrated": the pictures are sRGB. */
+	setShort(EXIF_IFD_EXIF, EXIF_TAG_COLOR_SPACE, 1);
 }
 
 Exif::~Exif()
