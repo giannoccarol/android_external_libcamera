@@ -51,6 +51,7 @@
 #include <libcamera/controls.h>
 #include <libcamera/formats.h>
 #include <libcamera/geometry.h>
+#include <libcamera/property_ids.h>
 #include <libcamera/stream.h>
 
 #include <libcamera/ipa/camss_ipa_interface.h>
@@ -73,6 +74,7 @@
 #include "libcamera/internal/v4l2_videodevice.h"
 
 #include "cpp_message.h"
+#include "flash_light.h"
 #include "sensor_exposure.h"
 
 namespace libcamera {
@@ -312,6 +314,10 @@ struct CamssFrameInfo {
 	bool manual;
 	bool exact;
 	bool exactInFlight;
+	/* Its buffers are with the driver, or were */
+	bool queued;
+	/* The level of the light its images need */
+	uint32_t light;
 
 	/* The middle of each image to enlarge, for the zooms that take it */
 	std::array<Rectangle, kNumPixPaths> enlarge;
@@ -377,10 +383,12 @@ public:
 	Rectangle zoomPath(CamssPath &path, const Rectangle &crop);
 
 	void paramsComputed(unsigned int frame, uint32_t bytesused, bool manual,
-			    const ControlList &sensorControls);
+			    uint32_t light, const ControlList &sensorControls);
 	void metadataReady(unsigned int frame, const ControlList &metadata);
 	void setSensorControls(unsigned int frame, const ControlList &sensorControls,
-			       const ControlList &lensControls);
+			       const ControlList &lensControls, uint32_t light);
+	bool lightNext() const;
+	unsigned int capturing() const;
 
 	/* The csid and ispif, and the VFE, the sensor goes through */
 	unsigned int csidIndex_;
@@ -418,6 +426,12 @@ public:
 	std::optional<unsigned int> lastManual_;
 	/* Where automatic exposure goes on from, after the exact ones */
 	std::optional<ControlList> resume_;
+
+	/* The light, and what the pictures and the measures before them need */
+	camss::FlashLight light_;
+	uint32_t pictureLight_ = 0;
+	uint32_t meteringLight_ = 0;
+	unsigned int litFrames_ = 0;
 
 	/* The part of the picture asked for, and what it takes of the CPU */
 	Rectangle zoom_;
@@ -616,6 +630,10 @@ int CamssCameraData::init(MediaDevice *media, MediaEntity *sensor,
 	initRaw(media);
 
 	exposure_.init(sensor_->device(), sensor_->sensorDelays());
+
+	/* The phones have one, beside the rear camera */
+	if (properties_.get(properties::Location) == properties::LocationBack)
+		light_.find();
 
 	params_->bufferReady.connect(this, &CamssCameraData::paramsBufferReady);
 	stats_->bufferReady.connect(this, &CamssCameraData::statsBufferReady);
@@ -1359,6 +1377,10 @@ void CamssCameraData::updateControls(const ControlInfoMap &ipaControls)
 				    whole, whole);
 	}
 	controls[&controls::draft::StillCapture] = ControlInfo(false, true, false);
+	if (!light_.exists()) {
+		controls.erase(&controls::draft::AeFlashMode);
+		controls.erase(&controls::draft::FlashMode);
+	}
 	controls[&controls::draft::NoiseReductionMode] = ControlInfo(
 		{ { ControlValue(controls::draft::NoiseReductionModeOff),
 		    ControlValue(controls::draft::NoiseReductionModeFast),
@@ -1387,6 +1409,8 @@ CamssFrameInfo *CamssCameraData::prepareFrameInfo(Request *request)
 	info.manual = false;
 	info.exact = false;
 	info.exactInFlight = false;
+	info.queued = false;
+	info.light = 0;
 	info.enlarge = {};
 	info.denoise = true;
 
@@ -1657,6 +1681,12 @@ void CamssCameraData::imagesDone(CamssFrameInfo &info)
 	if (!info.exactInFlight)
 		return;
 
+	/* The frame that follows may have started, unseen */
+	if (info.light && !--litFrames_ && !lightNext()) {
+		pictureLight_ = 0;
+		light_.set(meteringLight_, static_cast<int64_t>(frame_) + 1);
+	}
+
 	info.exactInFlight = false;
 	if (--exactFrames_ || manualExposure_ || !resume_)
 		return;
@@ -1722,13 +1752,15 @@ void CamssCameraData::matchStats()
 				stats.used = true;
 				ipaStats_[frame] = stats.buffer;
 				ipa_->processStats(frame, stats.buffer->cookie(),
-						   exposure_.get(stats.sequence));
+						   exposure_.get(stats.sequence),
+						   light_.at(stats.sequence));
 			} else if (info.timestamp < stats.timestamp) {
 				/* They come in order: there are none for this one */
 				LOG(Camss, Debug) << "No statistics for request " << frame;
 				info.statsDone = true;
+				const uint32_t before = std::max(stats.sequence, 1U) - 1;
 				ipa_->processStats(frame, kCamssNoStats,
-						   exposure_.get(std::max(stats.sequence, 1U) - 1));
+						   exposure_.get(before), light_.at(before));
 			}
 		}
 
@@ -1766,7 +1798,8 @@ void CamssCameraData::releaseStats(FrameBuffer *buffer)
 }
 
 void CamssCameraData::paramsComputed(unsigned int frame, uint32_t bytesused,
-				     bool manual, const ControlList &sensorControls)
+				     bool manual, uint32_t light,
+				     const ControlList &sensorControls)
 {
 	auto it = frameInfos_.find(frame);
 	if (it == frameInfos_.end())
@@ -1780,9 +1813,11 @@ void CamssCameraData::paramsComputed(unsigned int frame, uint32_t bytesused,
 	info.paramsSize = bytesused;
 	info.sensorControls = sensorControls;
 	info.manual = manual;
+	info.light = light_.exists() ? light : 0;
 	/* A picture and the raw frames of a burst are worth a few frames */
 	info.exact = manual &&
-		     (info.request->controls().get(controls::draft::StillCapture).value_or(false) ||
+		     (info.light ||
+		      info.request->controls().get(controls::draft::StillCapture).value_or(false) ||
 		      (paths_[kPathRaw].enabled &&
 		       info.request->findBuffer(&paths_[kPathRaw].stream)));
 
@@ -1798,6 +1833,9 @@ void CamssCameraData::frameStarted(uint32_t sequence)
 	frame_ = exposure_.frameStart(sequence, paths_[kPathEnc].subdev->frameStartTime());
 
 	queueWaiting();
+
+	/* Changed here, so that it is clear which rows of which frame see it */
+	light_.set(pictureLight_ ? pictureLight_ : meteringLight_, frame_);
 
 	if (!rawStreaming_ || rawQueued_ || exactFrames_ || !waiting_.empty()) {
 		rawIdle_ = 0;
@@ -1833,6 +1871,25 @@ void CamssCameraData::queueWaiting()
 	}
 }
 
+/* Whether the next request in line needs the light too */
+bool CamssCameraData::lightNext() const
+{
+	if (waiting_.empty() || light_.stale())
+		return false;
+
+	const auto it = frameInfos_.find(waiting_.front());
+	return it != frameInfos_.end() && it->second.light;
+}
+
+/* How many requests the driver has that no image has come for yet */
+unsigned int CamssCameraData::capturing() const
+{
+	return std::count_if(frameInfos_.begin(), frameInfos_.end(),
+			     [](const auto &it) {
+				     return it.second.queued && !it.second.timestamp;
+			     });
+}
+
 /*
  * Give the sensor the exposure of a request. Returns false for one that has to
  * wait: for the images of an earlier one, or for its own exposure to be in
@@ -1846,6 +1903,10 @@ bool CamssCameraData::setExposure(CamssFrameInfo &info)
 			exposure_.apply(info.sensorControls);
 			manualExposure_ = true;
 			lastManual_ = info.request->sequence();
+		}
+		if (info.light) {
+			pictureLight_ = info.light;
+			light_.set(info.light, -static_cast<int64_t>(camss::FlashLight::kDelay));
 		}
 		return true;
 	}
@@ -1863,7 +1924,13 @@ bool CamssCameraData::setExposure(CamssFrameInfo &info)
 		return true;
 	}
 
-	if (exactFrames_ && exposure_.differs(info.sensorControls))
+	const bool differs = exposure_.differs(info.sensorControls);
+	if (exactFrames_ && differs)
+		return false;
+
+	/* The frames before a picture are for others: do not change those too */
+	if (info.exact && (differs || info.light != pictureLight_) &&
+	    capturing() > exposure_.delay())
 		return false;
 
 	exposure_.set(info.sensorControls);
@@ -1875,7 +1942,16 @@ bool CamssCameraData::setExposure(CamssFrameInfo &info)
 		return true;
 
 	const std::optional<uint32_t> settled = exposure_.settled();
-	return settled && *settled <= frame_ + 1;
+	if (!settled)
+		return false;
+	if (!info.light)
+		return *settled <= frame_ + 1;
+
+	/* No longer than it takes: on just before the exposure is in force */
+	if (*settled <= frame_ + camss::FlashLight::kDelay)
+		pictureLight_ = info.light;
+
+	return *settled <= frame_ + 1 && light_.at(frame_ + 1) == info.light;
 }
 
 /*
@@ -1933,6 +2009,8 @@ void CamssCameraData::queueFrame(CamssFrameInfo &info)
 	const unsigned int frame = request->sequence();
 	int ret;
 
+	info.queued = true;
+
 	const auto &crop = request->controls().get(controls::ScalerCrop);
 	if (crop)
 		setZoom(*crop);
@@ -1945,9 +2023,15 @@ void CamssCameraData::queueFrame(CamssFrameInfo &info)
 		denoise_ = *noise != controls::draft::NoiseReductionModeOff;
 	info.denoise = denoise_;
 
+	const auto &flash = request->controls().get(controls::draft::FlashMode);
+	if (flash)
+		light_.setTorch(*flash == controls::draft::FlashModeTorch);
+
 	if (info.exact) {
 		info.exactInFlight = true;
 		exactFrames_++;
+		if (info.light)
+			litFrames_++;
 	}
 
 	/* A buffer the driver refuses never completes: do not wait for it */
@@ -2057,8 +2141,12 @@ void CamssCameraData::metadataReady(unsigned int frame, const ControlList &metad
 
 void CamssCameraData::setSensorControls(unsigned int frame,
 					const ControlList &sensorControls,
-					const ControlList &lensControls)
+					const ControlList &lensControls,
+					uint32_t light)
 {
+	if (running_)
+		meteringLight_ = light;
+
 	/*
 	 * What automatic exposure makes of a frame. It has no say while the
 	 * last request has an exposure of its own, nor with the frames from
@@ -2716,6 +2804,10 @@ int PipelineHandlerCamss::start(Camera *camera, [[maybe_unused]] const ControlLi
 	data->manualExposure_ = false;
 	data->lastManual_.reset();
 	data->resume_.reset();
+	data->light_.reset();
+	data->pictureLight_ = 0;
+	data->meteringLight_ = 0;
+	data->litFrames_ = 0;
 	data->rawStreaming_ = false;
 	data->rawQueued_ = 0;
 	data->rawIdle_ = 0;
@@ -2780,6 +2872,7 @@ void PipelineHandlerCamss::stopDevice(Camera *camera)
 	data->videoStreaming_ = false;
 	data->stats_->streamOff();
 	data->params_->streamOff();
+	data->light_.reset();
 
 	data->ipa_->stop();
 

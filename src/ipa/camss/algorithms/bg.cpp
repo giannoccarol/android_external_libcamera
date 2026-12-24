@@ -7,44 +7,74 @@
 
 #include <algorithm>
 
+#include "libipa/colours.h"
+
 namespace libcamera {
 
 namespace ipa::camss::algorithms {
+
+namespace {
+
+/* The columns and rows of the grid, which covers the frame, a window is in */
+struct Range {
+	int left, right, top, bottom;
+
+	bool contains(int column, int row) const
+	{
+		return column >= left && column <= right && row >= top && row <= bottom;
+	}
+
+	unsigned int regions() const
+	{
+		return (right - left + 1) * (bottom - top + 1);
+	}
+};
+
+Range bgRange(const IPAContext &context, const Rectangle &window)
+{
+	const int columns = context.configuration.bg.hNum;
+	const int rows = context.configuration.bg.vNum;
+	const Rectangle &area = context.sensorInfo.activeArea;
+	const Rectangle &crop = context.configuration.sensor.analogCrop;
+
+	if (window.isNull() || crop.isNull())
+		return { 0, columns - 1, 0, rows - 1 };
+
+	const int x = window.x + area.x - crop.x;
+	const int y = window.y + area.y - crop.y;
+	const int w = crop.width, h = crop.height;
+	const int left = std::clamp(x * columns / w, 0, columns - 1);
+	const int top = std::clamp(y * rows / h, 0, rows - 1);
+
+	return {
+		left,
+		std::clamp((x + static_cast<int>(window.width) - 1) * columns / w,
+			   left, columns - 1),
+		top,
+		std::clamp((y + static_cast<int>(window.height) - 1) * rows / h,
+			   top, rows - 1),
+	};
+}
+
+} /* namespace */
 
 BgMeans bgMeans(const IPAContext &context, const Vfe46Stats &stats,
 		bool skipExtremes, const Rectangle &window)
 {
 	std::span<const Vfe46BgRegion> bg = stats.get<Vfe46BgRegion>(CAMSS_VFE46_STATS_BG);
 	const int columns = context.configuration.bg.hNum;
-	const int rows = context.configuration.bg.vNum;
-	unsigned int num = columns * rows;
+	unsigned int num = columns * context.configuration.bg.vNum;
 	double r = 0, g = 0, b = 0;
 	unsigned int used = 0;
 
 	num = std::min<size_t>(num, bg.size());
 
-	/* The grid covers the frame, by rows: the first and last of the window */
-	int left = 0, right = columns - 1, top = 0, bottom = rows - 1;
-	const Rectangle &area = context.sensorInfo.activeArea;
-	const Rectangle &crop = context.configuration.sensor.analogCrop;
-	if (!window.isNull() && !crop.isNull()) {
-		const int x = window.x + area.x - crop.x;
-		const int y = window.y + area.y - crop.y;
-		const int w = crop.width, h = crop.height;
-
-		left = std::clamp(x * columns / w, 0, columns - 1);
-		right = std::clamp((x + static_cast<int>(window.width) - 1) * columns / w,
-				   left, columns - 1);
-		top = std::clamp(y * rows / h, 0, rows - 1);
-		bottom = std::clamp((y + static_cast<int>(window.height) - 1) * rows / h,
-				    top, rows - 1);
-	}
+	const Range range = bgRange(context, window);
 
 	for (unsigned int i = 0; i < num; i++) {
 		const Vfe46BgRegion &reg = bg[i];
-		const int column = i % columns, row = i / columns;
 
-		if (column < left || column > right || row < top || row > bottom)
+		if (!range.contains(i % columns, i / columns))
 			continue;
 
 		if (!reg.rCount || !reg.bCount || !reg.grCount || !reg.gbCount)
@@ -74,6 +104,54 @@ BgMeans bgMeans(const IPAContext &context, const Vfe46Stats &stats,
 
 	double n = used * kBgMaxValue;
 	return { RGB<double>({ r / n, g / n, b / n }), used };
+}
+
+std::vector<double> bgLuminance(const IPAContext &context, const Vfe46Stats &stats,
+				const RGB<double> &gains)
+{
+	std::span<const Vfe46BgRegion> bg = stats.get<Vfe46BgRegion>(CAMSS_VFE46_STATS_BG);
+	const size_t num = std::min<size_t>(context.configuration.bg.hNum *
+					    context.configuration.bg.vNum, bg.size());
+	std::vector<double> luminance(num, 0.0);
+
+	for (size_t i = 0; i < num; i++) {
+		const Vfe46BgRegion &reg = bg[i];
+		if (!reg.rCount || !reg.bCount || !reg.grCount || !reg.gbCount)
+			continue;
+
+		const RGB<double> mean({
+			reg.rSum / (reg.rCount * kBgMaxValue),
+			(reg.grSum / (reg.grCount * kBgMaxValue) +
+			 reg.gbSum / (reg.gbCount * kBgMaxValue)) / 2,
+			reg.bSum / (reg.bCount * kBgMaxValue),
+		});
+		luminance[i] = rec601LuminanceFromRGB((mean * gains).min(1.0));
+	}
+
+	return luminance;
+}
+
+std::vector<double> bgWeights(const IPAContext &context, const Rectangle &crop,
+			      const Rectangle &window, double windowWeight)
+{
+	const int columns = context.configuration.bg.hNum;
+	const Range all = bgRange(context, crop);
+	const Range part = bgRange(context, window);
+	std::vector<double> weights(columns * context.configuration.bg.vNum, 0.0);
+
+	if (window.isNull())
+		windowWeight = 0.0;
+
+	for (unsigned int i = 0; i < weights.size(); i++) {
+		const int column = i % columns, row = i / columns;
+
+		if (all.contains(column, row))
+			weights[i] += (1.0 - windowWeight) / all.regions();
+		if (part.contains(column, row))
+			weights[i] += windowWeight / part.regions();
+	}
+
+	return weights;
 }
 
 } /* namespace ipa::camss::algorithms */

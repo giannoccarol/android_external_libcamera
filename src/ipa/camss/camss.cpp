@@ -59,7 +59,8 @@ public:
 	void queueRequest(const uint32_t frame, const ControlList &controls) override;
 	void computeParams(const uint32_t frame, const uint32_t bufferId) override;
 	void processStats(const uint32_t frame, const uint32_t bufferId,
-			  const ControlList &sensorControls) override;
+			  const ControlList &sensorControls,
+			  const uint32_t light) override;
 
 protected:
 	std::string logPrefix() const override;
@@ -68,6 +69,7 @@ private:
 	void updateControls(ControlInfoMap *ipaControls);
 	ControlList exposureControls(uint32_t exposure, double gain,
 				     int32_t minFrameLines) const;
+	int32_t minFrameLines(const IPAFrameContext &frameContext) const;
 	void setControls(const uint32_t frame, const IPAFrameContext &frameContext);
 
 	std::map<unsigned int, MappedFrameBuffer> buffers_;
@@ -274,16 +276,16 @@ void IPACamss::computeParams(const uint32_t frame, const uint32_t bufferId)
 	 * exposure come from what it last got to.
 	 */
 	const agc::FrameContext &agc = frameContext.agc;
-	const bool manual = !agc.autoExposureEnabled && !agc.autoGainEnabled;
-	const int32_t frameLines =
-		std::lround(agc.minFrameDuration / context_.configuration.agc.lineDuration);
+	const uint32_t light = frameContext.flash.level;
+	const bool manual = (!agc.autoExposureEnabled && !agc.autoGainEnabled) || light;
 
-	paramsComputed.emit(frame, params.bytesused(), manual,
-			    exposureControls(agc.exposure, agc.gain, frameLines));
+	paramsComputed.emit(frame, params.bytesused(), manual, light,
+			    exposureControls(agc.exposure, agc.gain,
+					     minFrameLines(frameContext)));
 }
 
 void IPACamss::processStats(const uint32_t frame, const uint32_t bufferId,
-			    const ControlList &sensorControls)
+			    const ControlList &sensorControls, const uint32_t light)
 {
 	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
 	/* A frame can go without statistics: the pipeline handler has no buffer then */
@@ -299,6 +301,7 @@ void IPACamss::processStats(const uint32_t frame, const uint32_t bufferId,
 			? context_.sensorInfo.outputSize.height +
 				  sensorControls.get(V4L2_CID_VBLANK).get<int32_t>()
 			: 0;
+	frameContext.light = light;
 
 	ControlList metadata(controls::controls);
 
@@ -314,16 +317,35 @@ void IPACamss::processStats(const uint32_t frame, const uint32_t bufferId,
 	metadataReady.emit(frame, metadata);
 }
 
+/* The frame length of the highest frame rate the request allows */
+int32_t IPACamss::minFrameLines(const IPAFrameContext &frameContext) const
+{
+	return std::lround(frameContext.agc.minFrameDuration /
+			   context_.configuration.agc.lineDuration);
+}
+
 void IPACamss::setControls(const uint32_t frame, const IPAFrameContext &frameContext)
 {
+	const IPAActiveState::Flash &flash = context_.activeState.flash;
 	ControlList lensCtrls(context_.lensControls);
 	if (context_.configuration.lens)
 		lensCtrls.set(V4L2_CID_FOCUS_ABSOLUTE,
 			      static_cast<int32_t>(context_.activeState.af.position));
 
 	/* The sensor got the exposure of the request before the frame */
-	if (!frameContext.agc.autoExposureEnabled && !frameContext.agc.autoGainEnabled) {
-		setSensorControls.emit(frame, ControlList(context_.sensorControls), lensCtrls);
+	if ((!frameContext.agc.autoExposureEnabled && !frameContext.agc.autoGainEnabled) ||
+	    frameContext.flash.level) {
+		setSensorControls.emit(frame, ControlList(context_.sensorControls), lensCtrls,
+				       flash.metering);
+		return;
+	}
+
+	/* The scene is being measured with the light on */
+	if (flash.metering) {
+		setSensorControls.emit(frame,
+				       exposureControls(flash.exposure, flash.gain,
+							minFrameLines(frameContext)),
+				       lensCtrls, flash.metering);
 		return;
 	}
 
@@ -339,12 +361,21 @@ void IPACamss::setControls(const uint32_t frame, const IPAFrameContext &frameCon
 	const double gain = frameContext.agc.autoGainEnabled
 			  ? agc.automatic.gain : frameContext.agc.gain;
 
+	/* A frame that automatic exposure had no part in has no length for it */
+	if (frameContext.light) {
+		setSensorControls.emit(frame,
+				       exposureControls(exposure, gain,
+							minFrameLines(frameContext)),
+				       lensCtrls, 0);
+		return;
+	}
+
 	ControlList ctrls(context_.sensorControls);
 	agc::prepareControls(ctrls, context_.camHelper.get(), exposure, gain);
 	if (frameContext.agc.vblank && context_.sensorControls.count(V4L2_CID_VBLANK))
 		ctrls.set(V4L2_CID_VBLANK, static_cast<int32_t>(frameContext.agc.vblank));
 
-	setSensorControls.emit(frame, ctrls, lensCtrls);
+	setSensorControls.emit(frame, ctrls, lensCtrls, 0);
 }
 
 } /* namespace ipa::camss */

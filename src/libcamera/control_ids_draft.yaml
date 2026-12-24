@@ -315,6 +315,77 @@ controls:
         one, it goes by the whole picture.
       size: [n]
 
+  - FlashMode:
+      type: int32_t
+      direction: in
+      description: |
+        What the light beside the camera does, when AeFlashMode leaves it to
+        the application. Currently identical to ANDROID_FLASH_MODE.
+      enum:
+        - name: "Off"
+          value: 0
+          description: No light.
+        - name: Single
+          value: 1
+          description: The images of the request are captured with the light.
+        - name: Torch
+          value: 2
+          description: The light is on, until a request turns it off.
+
+  - AeFlashMode:
+      type: int32_t
+      direction: in
+      description: |
+        Whether automatic exposure lights the pictures, which are the images of
+        the requests with StillCapture. An AePrecaptureTrigger lets it measure
+        what the light does to the scene before the picture.
+      enum:
+        - name: "Off"
+          value: 0
+          description: No light, but for what FlashMode asks for.
+        - name: Auto
+          value: 1
+          description: Light the pictures when the scene is dark.
+        - name: Always
+          value: 2
+          description: Light all the pictures.
+
+  - FlashState:
+      type: int32_t
+      direction: out
+      description: |
+        The light the images of the request were captured with. The values are
+        those of ANDROID_FLASH_STATE.
+      enum:
+        - name: Ready
+          value: 2
+          description: Without the light, which could have been on.
+        - name: Fired
+          value: 3
+          description: With the light.
+        - name: Partial
+          value: 4
+          description: With the light for a part of the time or of the rows.
+
+  - AeFlashState:
+      type: int32_t
+      direction: out
+      description: |
+        What automatic exposure makes of the scene, for a picture with or
+        without the light.
+      enum:
+        - name: NotNeeded
+          value: 0
+          description: The scene is bright enough without the light.
+        - name: Needed
+          value: 1
+          description: The scene is dark enough for a picture to need the light.
+        - name: Metering
+          value: 2
+          description: |
+            Automatic exposure is getting ready for a picture, after an
+            AePrecaptureTrigger. It may have the light on.
+
   - LensShadingMap:
       type: float
       direction: out

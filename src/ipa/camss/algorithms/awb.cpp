@@ -93,6 +93,10 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
 	if (ret)
 		return ret;
 
+	const auto flash = tuningData["flashWhite"].get<std::vector<double>>();
+	if (flash && flash->size() == 2 && (*flash)[0] > 0.0 && (*flash)[1] > 0.0)
+		flashWhite_ = { (*flash)[0], (*flash)[1] };
+
 	return awbAlgo_.init(tuningData, context.ctrlMap);
 }
 
@@ -265,10 +269,39 @@ void Awb::queueRequest(IPAContext &context, const uint32_t frame,
 	}
 }
 
+/*
+ * White in a picture with the light: that of the scene and that of the light,
+ * each for its share. The measures before the picture tell both apart.
+ */
+void Awb::lightWithFlash(const IPAActiveState &state,
+			 IPAFrameContext &frameContext) const
+{
+	const auto &flash = state.flash;
+	RGB<double> white({ 0.0, 0.0, 0.0 });
+
+	if (flash.ambient.valid && flash.lit.valid)
+		white = flash.ambient.rgb +
+			(flash.lit.rgb - flash.ambient.rgb).max(0.0) * flash.ratio;
+	else if (flashWhite_)
+		white = RGB<double>({ flashWhite_->r, 1.0, flashWhite_->b });
+
+	if (std::min({ white.r(), white.g(), white.b() }) <= 0.0)
+		return;
+
+	frameContext.awb.gains = RGB<double>({ white.g() / white.r(), 1.0,
+					       white.g() / white.b() });
+	if (!whites_.empty())
+		frameContext.awb.colourTemperature =
+			nearestWhite({ white.r() / white.g(), white.b() / white.g() }).ct;
+}
+
 void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		  IPAFrameContext &frameContext, Vfe46Params *params)
 {
 	awbAlgo_.prepare(context.activeState.awb, frameContext.awb);
+
+	if (frameContext.flash.level && frameContext.awb.autoEnabled)
+		lightWithFlash(context.activeState, frameContext);
 
 	/*
 	 * A gain below one would leave the clipped highlights coloured: raise
@@ -293,7 +326,9 @@ void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	 */
 	const auto &automatic = context.activeState.agc.automatic;
 	double d = 1.0;
-	if (frameContext.agc.autoExposureEnabled && frameContext.agc.autoGainEnabled)
+	if (frameContext.flash.level)
+		d = std::clamp(frameContext.flash.digital, 1.0, maxDigitalGain_);
+	else if (frameContext.agc.autoExposureEnabled && frameContext.agc.autoGainEnabled)
 		d = std::clamp(automatic.digitalGain * automatic.quantizationGain,
 			       1.0, maxDigitalGain_);
 	else if (frameContext.locked)
@@ -333,14 +368,33 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		     { static_cast<float>(gains.r() / gains.g()),
 		       static_cast<float>(gains.b() / gains.g()) });
 
-	if (whites_.empty() || !awbStats.valid())
+	/* The light of a picture and of the measures before it is not the scene's */
+	const bool lit = frameContext.light || frameContext.flash.level;
+	if (!awbStats.valid() || (whites_.empty() && !lit))
 		return;
 
 	/* In place of the grey world's result, and with gains under one too */
 	state.automatic.gains = previous;
 	state.automatic.colourTemperature = previousCt;
 
+	if (whites_.empty())
+		return;
+
+	/* White as this frame has it, for a unit of exposure */
+	const double exposure = frameContext.sensor.exposure * frameContext.sensor.gain;
+	const double green = exposure > 0.0
+				   ? bgMeans(context, *stats, false).rgb.g() / exposure
+				   : 0.0;
 	const auto estimate = findWhite(context, *stats);
+	auto &flash = context.activeState.flash;
+
+	if (lit) {
+		if (frameContext.light != kLightMixed && !frameContext.flash.level && estimate)
+			flash.lit = { RGB<double>({ estimate->white.r, 1.0,
+						    estimate->white.b }) * green, true };
+		return;
+	}
+
 	if (estimate) {
 		const RGB<double> target({ 1.0 / estimate->white.r, 1.0,
 					   1.0 / estimate->white.b });
@@ -352,6 +406,10 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 			1.0 / (speed / estimate->ct + (1.0 - speed) / previousCt);
 		measured_ = true;
 	}
+
+	const RGB<double> &now = state.automatic.gains;
+	flash.ambient = { RGB<double>({ now.g() / now.r(), 1.0, now.g() / now.b() }) * green,
+			  std::min({ now.r(), now.g(), now.b() }) > 0.0 && green > 0.0 };
 
 	LOG(CamssAwb, Debug) << "Gains " << state.automatic.gains << ", "
 			     << state.automatic.colourTemperature << " K";

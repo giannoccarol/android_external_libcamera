@@ -148,6 +148,7 @@ private:
 	bool afLocked_ = false;
 	uint8_t aeMode_ = 1;
 	bool aeLock_ = false;
+	uint8_t flashMode_ = 0;
 	uint8_t controlMode_ = 1;
 	uint8_t awbMode_ = 1;
 	bool awbLock_ = false;

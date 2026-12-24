@@ -80,6 +80,7 @@ public:
 	/* Android AE mode, AE lock and control mode in effect for this request */
 	uint8_t aeMode_ = 1;
 	bool aeLock_ = false;
+	uint8_t flashMode_ = 0;
 	uint8_t controlMode_ = 1;
 	/* Android white balance mode and lock in effect for this request */
 	uint8_t awbMode_ = 1;

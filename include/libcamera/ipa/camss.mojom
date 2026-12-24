@@ -43,19 +43,24 @@ interface IPACamssInterface {
 
 	[async] queueRequest(uint32 frame, libcamera.ControlList reqControls);
 	[async] computeParams(uint32 frame, uint32 bufferId);
+	/* light: the level of the light the frame had, UINT32_MAX for a part of it */
 	[async] processStats(uint32 frame, uint32 bufferId,
-			     libcamera.ControlList sensorControls);
+			     libcamera.ControlList sensorControls, uint32 light);
 };
 
 interface IPACamssEventInterface {
 	/*
 	 * With the exposure, the gain and the frame length the request asks for
-	 * (manual), or else those automatic exposure has got to
+	 * (manual), or else those automatic exposure has got to, and the level
+	 * of the light its images need (0 for none)
 	 */
-	paramsComputed(uint32 frame, uint32 bytesused, bool manual,
+	paramsComputed(uint32 frame, uint32 bytesused, bool manual, uint32 light,
 		       libcamera.ControlList sensorControls);
 	metadataReady(uint32 frame, libcamera.ControlList metadata);
-	/* No sensor controls for a frame with an exposure of its own */
+	/*
+	 * No sensor controls for a frame with an exposure of its own. The light
+	 * is the one to measure the scene with, from now on.
+	 */
 	setSensorControls(uint32 frame, libcamera.ControlList sensorControls,
-			  libcamera.ControlList lensControls);
+			  libcamera.ControlList lensControls, uint32 light);
 };

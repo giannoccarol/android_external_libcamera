@@ -60,7 +60,12 @@ private:
 	std::optional<Estimate> findWhite(const IPAContext &context,
 					  const Vfe46Stats &stats) const;
 
+	void lightWithFlash(const IPAActiveState &state,
+			    IPAFrameContext &frameContext) const;
+
 	std::vector<White> whites_;
+	/* White under the light beside the camera (tuning) */
+	std::optional<Ratios> flashWhite_;
 	/* Whether the gains come from a picture, since the start */
 	bool measured_ = false;
 

@@ -5,7 +5,9 @@
 
 #pragma once
 
+#include <limits>
 #include <optional>
+#include <stdint.h>
 #include <string>
 
 #include <libcamera/base/utils.h>
@@ -24,6 +26,9 @@
 namespace libcamera {
 
 namespace ipa::camss {
+
+/* The light changed while the frame was captured: its statistics are no use */
+static constexpr uint32_t kLightMixed = std::numeric_limits<uint32_t>::max();
 
 struct IPASessionConfiguration {
 	agc::Session agc;
@@ -78,6 +83,37 @@ struct IPAActiveState {
 		double digital = 1.0;
 		bool locked = true;
 	} agcHold;
+
+	/* The light beside the camera, for the pictures of a dark scene */
+	struct Flash {
+		/* The colour of white under a light, times its brightness */
+		struct White {
+			RGB<double> rgb{ { 0.0, 0.0, 0.0 } };
+			bool valid = false;
+		};
+
+		/* As the application asked for last */
+		int32_t mode = 0;
+		int32_t direct = 0;
+		/* Whether the scene is too dark for a picture without it */
+		bool dark = false;
+
+		/*
+		 * Measuring the scene with the light on: its level, 0 when not
+		 * at it, and the exposure to do it with.
+		 */
+		uint32_t metering = 0;
+		uint32_t exposure = 0;
+		double gain = 1.0;
+
+		/*
+		 * What the scene looks like without the light and with that of
+		 * the measures, of which a picture has this many times as much.
+		 */
+		White ambient;
+		White lit;
+		double ratio = 1.0;
+	} flash;
 };
 
 struct IPAFrameContext : public FrameContext {
@@ -89,6 +125,15 @@ struct IPAFrameContext : public FrameContext {
 		double gain;
 		uint32_t frameLines;
 	} sensor;
+
+	/* The light it was captured with */
+	uint32_t light;
+
+	/* The light its images need, 0 for none, and the digital gain with it */
+	struct {
+		uint32_t level;
+		double digital;
+	} flash;
 
 	/* Automatic exposure locked, not values of the application */
 	bool locked;

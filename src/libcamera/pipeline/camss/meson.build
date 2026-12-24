@@ -3,5 +3,6 @@
 libcamera_internal_sources += files([
     'camss.cpp',
     'cpp_message.cpp',
+    'flash_light.cpp',
     'sensor_exposure.cpp',
 ])

@@ -1151,6 +1151,10 @@ int CameraCapabilities::initializeStaticMetadata()
 		availableRequestKeys_.insert(ANDROID_SENSOR_FRAME_DURATION);
 		availableRequestKeys_.insert(ANDROID_SENSOR_SENSITIVITY);
 	}
+	if (hasFlash_ && camControls.count(controls::draft::AeFlashMode.id())) {
+		aeAvailableModes.push_back(ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH);
+		aeAvailableModes.push_back(ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH);
+	}
 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_AVAILABLE_MODES,
 				  aeAvailableModes);
 
@@ -1588,8 +1592,8 @@ int CameraCapabilities::initializeStaticMetadata()
 
 	/* Flash static metadata. */
 	/*
-	 * A torch driven by the HAL (see CameraHalManager::setTorchMode()).
-	 * Capture requests do not fire it yet.
+	 * A torch driven by the HAL (see CameraHalManager::setTorchMode()), and
+	 * by the pipeline handler for the capture requests.
 	 */
 	char flashAvailable = hasFlash_ ? ANDROID_FLASH_INFO_AVAILABLE_TRUE
 					: ANDROID_FLASH_INFO_AVAILABLE_FALSE;

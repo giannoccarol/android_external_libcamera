@@ -1306,6 +1306,31 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 		controls.set(controls::draft::StillCapture,
 			     entry.data.u8[0] == ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE);
 
+	if (supported.count(controls::draft::AeFlashMode.id())) {
+		int32_t mode = controls::draft::AeFlashModeOff;
+		if (controlMode_ != ANDROID_CONTROL_MODE_OFF) {
+			if (aeMode_ == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH)
+				mode = controls::draft::AeFlashModeAuto;
+			else if (aeMode_ == ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+				mode = controls::draft::AeFlashModeAlways;
+		}
+		controls.set(controls::draft::AeFlashMode, mode);
+
+		/* The other modes of automatic exposure leave it alone */
+		if (settings.getEntry(ANDROID_FLASH_MODE, &entry))
+			flashMode_ = entry.data.u8[0];
+		descriptor->flashMode_ = mode == controls::draft::AeFlashModeOff
+						 ? flashMode_
+						 : ANDROID_FLASH_MODE_OFF;
+		controls.set(controls::draft::FlashMode,
+			     static_cast<int32_t>(descriptor->flashMode_));
+
+		if (settings.getEntry(ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER, &entry) &&
+		    *entry.data.u8 != ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+			controls.set(controls::draft::AePrecaptureTrigger,
+				     static_cast<int32_t>(*entry.data.u8));
+	}
+
 	if (supported.count(controls::ExposureValue.id()) &&
 	    settings.getEntry(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &entry))
 		controls.set(controls::ExposureValue,
@@ -2157,11 +2182,17 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 			(uint8_t)ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
 	resultMetadata->addEntry(ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER, value);
 
+	const auto &aeFlash = metadata.get(controls::draft::AeFlashState);
 	if (descriptor.controlMode_ == ANDROID_CONTROL_MODE_OFF ||
 	    descriptor.aeMode_ == ANDROID_CONTROL_AE_MODE_OFF)
 		value = ANDROID_CONTROL_AE_STATE_INACTIVE;
+	else if (aeFlash == controls::draft::AeFlashStateMetering)
+		value = ANDROID_CONTROL_AE_STATE_PRECAPTURE;
 	else if (descriptor.aeLock_)
 		value = ANDROID_CONTROL_AE_STATE_LOCKED;
+	else if (aeFlash == controls::draft::AeFlashStateNeeded &&
+		 descriptor.aeMode_ == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH)
+		value = ANDROID_CONTROL_AE_STATE_FLASH_REQUIRED;
 	else
 		value = ANDROID_CONTROL_AE_STATE_CONVERGED;
 	resultMetadata->addEntry(ANDROID_CONTROL_AE_STATE, value);
@@ -2289,10 +2320,17 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 	value = ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF;
 	resultMetadata->addEntry(ANDROID_CONTROL_VIDEO_STABILIZATION_MODE, value);
 
-	value = ANDROID_FLASH_MODE_OFF;
+	value = descriptor.flashMode_;
 	resultMetadata->addEntry(ANDROID_FLASH_MODE, value);
 
-	value = ANDROID_FLASH_STATE_UNAVAILABLE;
+	/* The values of the control are those of Android */
+	const auto &flashState = metadata.get(controls::draft::FlashState);
+	if (!flashState)
+		value = ANDROID_FLASH_STATE_UNAVAILABLE;
+	else if (descriptor.flashMode_ == ANDROID_FLASH_MODE_TORCH)
+		value = ANDROID_FLASH_STATE_FIRED;
+	else
+		value = *flashState;
 	resultMetadata->addEntry(ANDROID_FLASH_STATE, value);
 
 	resultMetadata->addEntry(ANDROID_LENS_APERTURE, capabilities_.aperture());

@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include <libipa/colours.h>
 
 #include "../ipa_context.h"
@@ -29,6 +31,17 @@ struct BgMeans {
  */
 BgMeans bgMeans(const IPAContext &context, const Vfe46Stats &stats,
 		bool skipExtremes, const Rectangle &window = {});
+
+/* The luminance of each region with these white balance gains, 1.0 when full */
+std::vector<double> bgLuminance(const IPAContext &context, const Vfe46Stats &stats,
+				const RGB<double> &gains);
+
+/*
+ * The share of each region in a mean of the frame, or of a crop of it, in which
+ * a window counts for as much as its weight. They add up to one.
+ */
+std::vector<double> bgWeights(const IPAContext &context, const Rectangle &crop,
+			      const Rectangle &window, double windowWeight);
 
 } /* namespace ipa::camss::algorithms */
 

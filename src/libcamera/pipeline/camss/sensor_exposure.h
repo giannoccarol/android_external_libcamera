@@ -50,6 +50,8 @@ public:
 	ControlList get(uint32_t sequence) const;
 	/* The first frame captured with the newest values, once written */
 	std::optional<uint32_t> settled() const;
+	/* Frames from set() to that one: they are written as the next one starts */
+	unsigned int delay() const { return maxDelay_ + 1; }
 
 private:
 	struct Control {
