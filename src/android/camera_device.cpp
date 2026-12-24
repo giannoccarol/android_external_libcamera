@@ -1800,9 +1800,14 @@ void CameraDevice::requestComplete(Request *request)
 	 * and complete the request with all buffers in error state.
 	 */
 	if (request->status() != Request::RequestComplete) {
-		LOG(HAL, Error) << "Request " << request->cookie()
-				<< " not successfully completed: "
-				<< request->status();
+		/* The requests that are left when the camera stops are no error */
+		if (request->status() == Request::RequestCancelled)
+			LOG(HAL, Debug) << "Request " << request->cookie()
+					<< " cancelled";
+		else
+			LOG(HAL, Error) << "Request " << request->cookie()
+					<< " not successfully completed: "
+					<< request->status();
 
 		abortRequest(descriptor);
 		completeDescriptor(descriptor);
