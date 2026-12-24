@@ -174,11 +174,17 @@ void sortCamera3StreamConfigs(std::vector<Camera3StreamConfig> &unsortedConfigs,
 	unsortedConfigs = sortedConfigs;
 }
 
+bool isRaw(const Camera3StreamConfig &config)
+{
+	return PixelFormatInfo::info(config.config.pixelFormat).colourEncoding ==
+	       PixelFormatInfo::ColourEncodingRAW;
+}
+
 /*
  * Make room for the streams a camera can't produce: the smallest YUV stream is
  * scaled down in software from the smallest of the others that covers it, the
- * viewfinder as a rule. The streams of JPEG and of the video encoder are left
- * alone.
+ * viewfinder as a rule. The streams of JPEG, of the video encoder and of raw
+ * frames are left alone.
  */
 bool deriveSmallestStreamConfig(std::vector<Camera3StreamConfig> &streamConfigs)
 {
@@ -186,7 +192,8 @@ bool deriveSmallestStreamConfig(std::vector<Camera3StreamConfig> &streamConfigs)
 		return config.config.size.width * config.config.size.height;
 	};
 	auto isViewOrYuv = [](const Camera3StreamConfig &config) {
-		return std::none_of(config.streams.begin(), config.streams.end(),
+		return !isRaw(config) &&
+		       std::none_of(config.streams.begin(), config.streams.end(),
 				    [](const auto &stream) {
 					    return stream.stream->format == HAL_PIXEL_FORMAT_BLOB ||
 						   stream.stream->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER;
@@ -227,18 +234,24 @@ bool deriveSmallestStreamConfig(std::vector<Camera3StreamConfig> &streamConfigs)
 
 /*
  * Derive all streams from the largest one, for cameras that produce a single
- * processed stream. A JPEG stream needs a source of its own size.
+ * processed stream. A JPEG stream needs a source of its own size. Raw frames
+ * come from the sensor, beside it.
  */
 bool deriveCamera3StreamConfigs(std::vector<Camera3StreamConfig> &streamConfigs)
 {
-	auto largest = std::max_element(streamConfigs.begin(), streamConfigs.end(),
+	const auto end = std::stable_partition(streamConfigs.begin(), streamConfigs.end(),
+					       [](const auto &config) { return !isRaw(config); });
+	if (end - streamConfigs.begin() < 2)
+		return false;
+
+	auto largest = std::max_element(streamConfigs.begin(), end,
 					[](const auto &a, const auto &b) {
 						return a.config.size.width * a.config.size.height <
 						       b.config.size.width * b.config.size.height;
 					});
 	Camera3StreamConfig derived = *largest;
 
-	for (auto it = streamConfigs.begin(); it != streamConfigs.end(); ++it) {
+	for (auto it = streamConfigs.begin(); it != end; ++it) {
 		if (it == largest)
 			continue;
 
@@ -262,7 +275,8 @@ bool deriveCamera3StreamConfigs(std::vector<Camera3StreamConfig> &streamConfigs)
 			stream.stream->usage |= GRALLOC_USAGE_SW_WRITE_OFTEN;
 	}
 
-	streamConfigs = { std::move(derived) };
+	streamConfigs.erase(streamConfigs.begin() + 1, end);
+	streamConfigs.front() = std::move(derived);
 	return true;
 }
 
