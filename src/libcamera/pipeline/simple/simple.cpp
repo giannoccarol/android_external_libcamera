@@ -277,6 +277,7 @@ static const SimplePipelineInfo supportedDevices[] = {
 	{ "j721e-csi2rx", {}, true },
 	{ "mtk-seninf", { { "mtk-mdp", 3 } }, false },
 	{ "mxc-isi", {}, false },
+	{ "qcom-camss", {}, true },
 	{ "sun6i-csi", {}, false },
 };
 
@@ -2130,6 +2131,10 @@ bool SimplePipelineHandler::match(DeviceEnumerator *enumerator)
 	for (const SimplePipelineInfo &inf : supportedDevices) {
 		DeviceMatch dm(inf.driver);
 		while ((media = acquireMediaDevice(enumerator, dm))) {
+			/* The camss handler takes the ones with a hardware ISP */
+			if (media->getEntityByName("msm_vfe0_isp_params"))
+				continue;
+
 			/*
 			 * If match succeeds, return true to let match() be
 			 * called again on a new instance of the pipeline
