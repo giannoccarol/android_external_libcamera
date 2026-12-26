@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
- * Qualcomm VFE 4.6 static block state
+ * Qualcomm VFE 4.6 and 4.4 static block state
  */
 
 #include "base.h"
@@ -157,7 +157,7 @@ int Base::configure(IPAContext &context, const IPACameraSensorInfo &configInfo)
 	return 0;
 }
 
-void Base::prepare([[maybe_unused]] IPAContext &context,
+void Base::prepare(IPAContext &context,
 		   const uint32_t frame,
 		   [[maybe_unused]] IPAFrameContext &frameContext,
 		   Vfe46Params *params)
@@ -189,7 +189,12 @@ void Base::prepare([[maybe_unused]] IPAContext &context,
 		}
 	}
 
-	if (!geometry_.isNull())
+	if (geometry_.isNull())
+		return;
+
+	if (context.hw->version == kVfe44)
+		writeGeometryVfe44(geometry_, params);
+	else
 		writeGeometry(geometry_, params);
 }
 
@@ -217,10 +222,46 @@ uint32_t scalerPhase(double ratio)
 	return 0;
 }
 
+/* The same on the VFE 4.4: at Q(13 + reso), in 18 bits */
+uint32_t scalerPhaseVfe44(double ratio)
+{
+	for (int reso = 3; reso >= 0; reso--) {
+		uint32_t mult = static_cast<uint32_t>(ratio * (1 << (13 + reso)));
+		if (mult < (1u << 18))
+			return mult | reso << 20;
+	}
+	return 0;
+}
+
 uint32_t log2Ceil(uint32_t n)
 {
 	return n <= 1 ? 0 : 32 - __builtin_clz(n - 1);
 }
+
+/* The 13x17 node mesh of the lens shading over the Bayer plane, centred */
+struct RolloffGrid {
+	RolloffGrid(uint32_t w, uint32_t h)
+	{
+		uint32_t ow = 0, oh = 0;
+		for (int i = 3; i >= 0; i--) {
+			sw = ceilDiv(ceilDiv(ceilDiv(w, 16), 1u << i), 2);
+			sh = ceilDiv(ceilDiv(ceilDiv(h, 12), 1u << i), 2);
+			bw = sw << i;
+			bh = sh << i;
+			ow = 16 * bw - w / 2;
+			oh = 12 * bh - h / 2;
+			interp = i;
+			if (i == 0 || (sw >= 9 && sh >= 9 && ow < bw && oh < bh))
+				break;
+		}
+		offx = ow / 2;
+		offy = oh / 2;
+	}
+
+	/* Cells, their parts for the interpolation, and the first one's offset */
+	uint32_t bw, bh, sw, sh, offx, offy;
+	uint32_t interp;
+};
 
 } /* namespace */
 
@@ -238,27 +279,14 @@ void Base::writeGeometry(const Size &size, Vfe46Params *params) const
 	const uint32_t w = size.width;
 	const uint32_t h = size.height;
 
-	/* Rolloff: 13x17 node mesh over the Bayer plane, centred */
-	uint32_t interp = 0, sw = 0, sh = 0, bw = 0, bh = 0, ow = 0, oh = 0;
-	for (int i = 3; i >= 0; i--) {
-		sw = ceilDiv(ceilDiv(ceilDiv(w, 16), 1u << i), 2);
-		sh = ceilDiv(ceilDiv(ceilDiv(h, 12), 1u << i), 2);
-		bw = sw << i;
-		bh = sh << i;
-		ow = 16 * bw - w / 2;
-		oh = 12 * bh - h / 2;
-		interp = i;
-		if (i == 0 || (sw >= 9 && sh >= 9 && ow < bw && oh < bh))
-			break;
-	}
-	const uint32_t offx = ow / 2, offy = oh / 2;
-	const uint32_t dx = (1u << 20) / sw, dy = (1u << 20) / sh;
-	const uint32_t sgx = offx / sw, px = offx % sw;
-	const uint32_t sgy = offy / sh, py = offy % sh;
+	const RolloffGrid g(w, h);
+	const uint32_t dx = (1u << 20) / g.sw, dy = (1u << 20) / g.sh;
+	const uint32_t sgx = g.offx / g.sw, px = g.offx % g.sw;
+	const uint32_t sgy = g.offy / g.sh, py = g.offy % g.sh;
 	const uint32_t rolloff[] = {
-		(bw - 1) | (bh - 1) << 16,
-		(sh - 1) | dy << 12 | interp << 30,
-		(sw - 1) | dx << 12,
+		(g.bw - 1) | (g.bh - 1) << 16,
+		(g.sh - 1) | dy << 12 | g.interp << 30,
+		(g.sw - 1) | dx << 12,
 		0, 0, 0,
 		(py * dy) << 12,
 		px | py << 12 | std::min(sgx, 7u) << 24 | std::min(sgy, 7u) << 28,
@@ -327,6 +355,61 @@ void Base::writeGeometry(const Size &size, Vfe46Params *params) const
 	const uint32_t ihShift = std::max<int>(0, static_cast<int>(log2Ceil(ihw * ihh)) - 18);
 	params->mask(0x9b8, 0xfu << 9 | 0xfu << 14 | 0xfu << 26,
 		     rsShift << 9 | csShift << 14 | ihShift << 26);
+}
+
+/*
+ * The same for the VFE 4.4. The blocks that are not in use there, the other
+ * statistics, keep the size of the mode the records are of.
+ */
+void Base::writeGeometryVfe44(const Size &size, Vfe46Params *params) const
+{
+	const uint32_t w = size.width;
+	const uint32_t h = size.height;
+
+	const RolloffGrid g(w, h);
+	const uint32_t dx = (1u << 20) / g.sw, dy = (1u << 13) / g.sh;
+	const uint32_t px = g.offx % g.sw, py = g.offy % g.sh;
+	const uint32_t rolloff[] = {
+		(g.bw - 1) | (g.bh - 1) << 9,
+		(dx & 0x1ffff) | (dy & 0x3ff) << 20 | g.interp << 30,
+		(g.sw - 1) | (g.sh - 1) << 9,
+		0, 0, 0,
+		(g.offx / g.bw & 0x3f) | (g.offy / g.bh & 0x3f) << 6 | px << 12 | py << 21,
+		(py * dy & 0x1fff) | (g.offx / g.sw & 7) << 16 | (g.offy / g.sh & 7) << 24,
+	};
+	params->write(0x404, rolloff);
+
+	/* LTM: 320x240 downscaler and its 12x9 grid */
+	const uint32_t cellw = ceilDiv(w, 12), cellh = ceilDiv(h, 9);
+	const uint32_t dw = (1u << 15) / cellw, dh = (1u << 15) / cellh;
+	const uint32_t ltm[] = {
+		w | 320 << 16, scalerPhaseVfe44(w / 320.0), 0,
+		h | 240 << 16, scalerPhaseVfe44(h / 240.0), 0,
+		1u << 12, 0,
+		dw | dw << 16, dh | dh << 16, cellw, cellh | cellh << 16,
+	};
+	const uint32_t ltmInput[] = { w, h };
+	params->write(0x980, ltm);
+	params->write(0xab0, ltmInput);
+
+	/* BG 64x48 */
+	const uint32_t bgw = std::min(w / 64, 512u) & ~1u, bgh = std::min(h / 48, 256u) & ~1u;
+	const uint32_t bg[] = {
+		0, (bgw - 1) | (bgh - 1) << 10 | 63u << 18 | 47u << 25,
+	};
+	params->write(0x898, bg);
+
+	/* BF 3x3 in the centre (AF reprograms it) */
+	const uint32_t bfw = std::min(w / 15, 512u) & ~1u, bfh = std::min(h * 4 / 45, 512u) & ~1u;
+	const uint32_t bf[] = {
+		((w / 2 - 3 * bfw / 2) & ~1u) | ((h / 2 - 3 * bfh / 2) & ~1u) << 16,
+		(bfw - 1) | (bfh - 1) << 12 | 2u << 21 | 2u << 28,
+	};
+	params->write(0x8a4, bf);
+
+	/* BHIST over the frame in 2x2 quads */
+	const uint32_t bhist[] = { 0, (w / 2 - 1) | (h / 2 - 1) << 12 };
+	params->write(0x8bc, bhist);
 }
 
 REGISTER_IPA_ALGORITHM(Base, "Base")

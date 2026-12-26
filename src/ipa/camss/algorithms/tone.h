@@ -35,7 +35,7 @@ private:
 	using Curve = std::array<float, kSteps + 1>;
 
 	static Curve sample(std::span<const float> points);
-	void write(unsigned int bank, Vfe46Params *params) const;
+	void write(const IspHw &hw, unsigned int bank, Vfe46Params *params) const;
 
 	/* The curve of the tuning file, and those of a request: R, G, B */
 	Curve tuned_{};

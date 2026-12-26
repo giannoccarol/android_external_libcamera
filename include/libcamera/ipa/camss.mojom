@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 /*
- * Qualcomm CAMSS VFE 4.6 hardware ISP: pipeline handler <-> IPA interface.
+ * Qualcomm CAMSS VFE 4.6 and 4.4 hardware ISP: pipeline handler <-> IPA interface.
  *
  * Per request (frame = request sequence) the pipeline handler asks the IPA
  * to fill a parameters buffer (struct camss_vfe46_params, register and DMI
@@ -24,7 +24,9 @@ struct IPAConfigInfo {
 };
 
 interface IPACamssInterface {
+	/* vfeVersion: 0x46 or 0x44 */
 	init(libcamera.IPASettings settings,
+	     uint32 vfeVersion,
 	     libcamera.IPACameraSensorInfo sensorInfo,
 	     libcamera.ControlInfoMap sensorControls,
 	     libcamera.ControlInfoMap lensControls)

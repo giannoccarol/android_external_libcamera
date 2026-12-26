@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
- * Qualcomm VFE 4.6 static block state
+ * Qualcomm VFE 4.6 and 4.4 static block state
  */
 
 #pragma once
@@ -51,6 +51,7 @@ private:
 
 	int loadRecords(const std::string &path, Mode &mode);
 	void writeGeometry(const Size &size, Vfe46Params *params) const;
+	void writeGeometryVfe44(const Size &size, Vfe46Params *params) const;
 
 	std::vector<Mode> modes_;
 	const Mode *mode_ = nullptr;

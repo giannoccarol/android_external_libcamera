@@ -565,15 +565,15 @@ void Agc::process(IPAContext &context, const uint32_t frame,
 				      means.b() * wb.b() });
 
 		std::vector<uint32_t> bins(kHistBins, 0);
-		std::span<const uint32_t> bh = stats->get<uint32_t>(CAMSS_VFE46_STATS_BHIST);
+		std::span<const uint32_t> bh = stats->bhist();
 		if (!window_.isNull()) {
 			/* The rest of the picture has no say in it */
 			bins[std::clamp<int>(means.g() * kHistBins, 0, kHistBins - 1)] = 1;
-		} else if (bh.size() >= kVfe46BhistBins * 4) {
+		} else if (bh.size() >= kHistBins * 4) {
 			/* Gr and Gb counts, interleaved after R and B */
-			for (unsigned int i = 0; i < kVfe46BhistBins; i++)
-				bins[i * kHistBins / kVfe46BhistBins] +=
-					bh[i * 4 + 2] + bh[i * 4 + 3];
+			const unsigned int num = bh.size() / 4;
+			for (unsigned int i = 0; i < num; i++)
+				bins[i * kHistBins / num] += bh[i * 4 + 2] + bh[i * 4 + 3];
 		} else {
 			bins[0] = 1;
 		}

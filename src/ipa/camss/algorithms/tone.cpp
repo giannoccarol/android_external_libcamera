@@ -24,14 +24,13 @@ namespace ipa::camss::algorithms {
 LOG_DEFINE_CATEGORY(CamssTone)
 
 /*
- * The table of each colour is a DMI RAM of 512 words: the output at 14 bits,
- * and above it the difference from that of the next step. There are two for
- * each colour, G, B and R, and a register with a bit for each one to choose
- * which the block reads.
+ * The table of each colour is a DMI RAM of 512 words on the VFE 4.6: the
+ * output at 14 bits, and above it the difference from that of the next step.
+ * It is of 256 words, at 12 bits, on the VFE 4.4. There are two for each
+ * colour, G, B and R, and a register with a bit for each one to choose which
+ * the block reads.
  */
-static constexpr uint32_t kToneCfg = 0x6d0;
 static constexpr uint32_t kToneBankAll = 7;
-static constexpr uint32_t kToneRamFirst = 0x2f;
 static constexpr unsigned int kToneColours[] = { 1, 2, 0 };
 
 /* The curve of the camera, as applications get to see it */
@@ -154,24 +153,26 @@ void Tone::queueRequest([[maybe_unused]] IPAContext &context,
 	custom_ = true;
 }
 
-void Tone::write(unsigned int bank, Vfe46Params *params) const
+void Tone::write(const IspHw &hw, unsigned int bank, Vfe46Params *params) const
 {
-	std::array<uint32_t, kSteps> table;
+	std::vector<uint32_t> table(hw.toneSteps);
+	const unsigned int stride = kSteps / hw.toneSteps;
+	const int full = (1 << hw.toneBits) - 1;
 
 	for (unsigned int ram = 0; ram < 3; ram++) {
 		const Curve &curve = custom_ ? curves_[kToneColours[ram]] : tuned_;
-		int value = std::lround(curve[0] * 16383);
+		int value = std::lround(curve[0] * full);
 
-		for (unsigned int step = 0; step < kSteps; step++) {
-			const int next = std::lround(curve[step + 1] * 16383);
-			table[step] = static_cast<uint32_t>(next - value) << 14 | value;
+		for (unsigned int step = 0; step < hw.toneSteps; step++) {
+			const int next = std::lround(curve[(step + 1) * stride] * full);
+			table[step] = static_cast<uint32_t>(next - value) << hw.toneBits | value;
 			value = next;
 		}
-		params->dmi32(kToneRamFirst + 2 * ram + bank, table);
+		params->dmi32(hw.toneRam + 2 * ram + bank, table);
 	}
 }
 
-void Tone::prepare([[maybe_unused]] IPAContext &context, const uint32_t frame,
+void Tone::prepare(IPAContext &context, const uint32_t frame,
 		   [[maybe_unused]] IPAFrameContext &frameContext,
 		   Vfe46Params *params)
 {
@@ -180,8 +181,8 @@ void Tone::prepare([[maybe_unused]] IPAContext &context, const uint32_t frame,
 		bank_ = 0;
 		changed_ = false;
 		if (custom_)
-			write(bank_, params);
-		params->write(kToneCfg, 0);
+			write(*context.hw, bank_, params);
+		params->write(context.hw->tone, 0);
 		return;
 	}
 
@@ -189,8 +190,8 @@ void Tone::prepare([[maybe_unused]] IPAContext &context, const uint32_t frame,
 		return;
 
 	bank_ ^= 1;
-	write(bank_, params);
-	params->write(kToneCfg, bank_ ? kToneBankAll : 0);
+	write(*context.hw, bank_, params);
+	params->write(context.hw->tone, bank_ ? kToneBankAll : 0);
 	changed_ = false;
 }
 

@@ -70,6 +70,9 @@ private:
 	int32_t searchMax_ = 0;
 	Rectangle analogCrop_;
 	Size inputSize_;
+	/* Regions on a side of the grid over the focus window, and their largest size */
+	unsigned int grid_ = 4;
+	Size maxRegion_;
 
 	/* State */
 	int mode_ = 0;

@@ -24,15 +24,11 @@ namespace ipa::camss::algorithms {
 LOG_DEFINE_CATEGORY(CamssDenoise)
 
 /*
- * Adaptive Bayer filter: configuration word at 0x524, bit 2 selects the
- * table bank the filter reads. Its four tables are DMI RAMs 0x15/0x17/0x19/
- * 0x1b for bank 0 and the next RAM up for bank 1. Region files hold the
- * bank 0 form.
+ * Adaptive Bayer filter: a bit of the configuration word selects the bank of
+ * the tables the filter reads. There are four, each with a DMI RAM for bank 0
+ * and the next RAM up for bank 1. Region files hold the bank 0 form.
  */
-static constexpr uint32_t kAbfCfg = 0x524;
-static constexpr uint32_t kAbfBankBit = 1u << 2;
-static constexpr uint32_t kAbfRamFirst = 0x15;
-static constexpr uint32_t kAbfRamLast = 0x1c;
+static constexpr unsigned int kAbfRams = 8;
 
 /* Fraction of a region's lower gain the gain must drop below to leave it */
 static constexpr double kHysteresis = 0.9;
@@ -157,16 +153,16 @@ unsigned int Denoise::selectRegion(double gain) const
 	return idx;
 }
 
-void Denoise::apply(const Region &region, unsigned int bank,
+void Denoise::apply(const IspHw &hw, const Region &region, unsigned int bank,
 		    Vfe46Params *params) const
 {
 	for (const Record &r : region.records) {
 		switch (r.type) {
 		case CAMSS_VFE46_REC_WRITE: {
 			std::vector<uint32_t> data = r.data;
-			if (r.offset <= kAbfCfg && kAbfCfg < r.offset + 4 * data.size()) {
-				uint32_t &cfg = data[(kAbfCfg - r.offset) / 4];
-				cfg = (cfg & ~kAbfBankBit) | (bank ? kAbfBankBit : 0);
+			if (r.offset <= hw.abf && hw.abf < r.offset + 4 * data.size()) {
+				uint32_t &cfg = data[(hw.abf - r.offset) / 4];
+				cfg = (cfg & ~hw.abfBank) | (bank ? hw.abfBank : 0);
 			}
 			params->write(r.offset, data);
 			break;
@@ -178,8 +174,8 @@ void Denoise::apply(const Region &region, unsigned int bank,
 		case CAMSS_VFE46_REC_DMI32:
 		case CAMSS_VFE46_REC_DMI64: {
 			uint32_t ram = r.offset & 0xff;
-			if (ram >= kAbfRamFirst && ram <= kAbfRamLast)
-				ram = (ram | 1u) + bank;
+			if (ram >= hw.abfRam && ram < hw.abfRam + kAbfRams)
+				ram = hw.abfRam + ((ram - hw.abfRam) & ~1u) + bank;
 			if (r.type == CAMSS_VFE46_REC_DMI32)
 				params->dmi32(ram, r.data);
 			else
@@ -214,7 +210,7 @@ void Denoise::prepare(IPAContext &context,
 	if (frame == 0) {
 		current_ = idx;
 		bank_ = 0;
-		apply(regions_[current_], bank_, params);
+		apply(*context.hw, regions_[current_], bank_, params);
 		return;
 	}
 
@@ -223,7 +219,7 @@ void Denoise::prepare(IPAContext &context,
 
 	current_ = idx;
 	bank_ ^= 1;
-	apply(regions_[current_], bank_, params);
+	apply(*context.hw, regions_[current_], bank_, params);
 }
 
 REGISTER_IPA_ALGORITHM(Denoise, "Denoise")

@@ -46,7 +46,8 @@ private:
 	};
 
 	Mesh meshFor(unsigned int ct) const;
-	void writeMesh(const Mesh &mesh, unsigned int bank, Vfe46Params *params) const;
+	void writeMesh(const IspHw &hw, const Mesh &mesh, unsigned int bank,
+		       Vfe46Params *params) const;
 
 	/* As calibrated, over the whole picture, and over the current mode */
 	std::vector<Set> sets_;

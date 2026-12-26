@@ -50,7 +50,8 @@ private:
 
 	int loadRecords(const std::string &path, Region &region);
 	unsigned int selectRegion(double gain) const;
-	void apply(const Region &region, unsigned int bank, Vfe46Params *params) const;
+	void apply(const IspHw &hw, const Region &region, unsigned int bank,
+		   Vfe46Params *params) const;
 
 	std::vector<Region> regions_;
 	unsigned int current_ = 0;

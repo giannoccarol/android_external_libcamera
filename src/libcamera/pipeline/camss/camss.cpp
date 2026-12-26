@@ -142,7 +142,19 @@ constexpr uint32_t kCamssNoStats = std::numeric_limits<uint32_t>::max();
 /* Largest downscale of the PIX scaler, per direction */
 constexpr unsigned int kCamssScalerRatioMax = 16;
 
-constexpr unsigned int kCamssStatsBufferSize = 0x17e000;
+/* What differs between the versions of the VFE, by the formats of their nodes */
+struct CamssIsp {
+	/* As the IPA module wants it */
+	uint32_t version;
+	uint32_t paramsFormat;
+	uint32_t statsFormat;
+	unsigned int statsSize;
+};
+
+constexpr CamssIsp kCamssIsps[] = {
+	{ 0x46, V4L2_META_FMT_QCOM_VFE46_PARAMS, V4L2_META_FMT_QCOM_VFE46_STATS, 0x17e000 },
+	{ 0x44, V4L2_META_FMT_QCOM_VFE44_PARAMS, V4L2_META_FMT_QCOM_VFE44_STATS, 0x19000 },
+};
 
 /* camss entity pads */
 constexpr unsigned int kSinkPad = 0;
@@ -400,6 +412,7 @@ public:
 	std::unique_ptr<V4L2Subdevice> ispif_;
 	std::unique_ptr<V4L2VideoDevice> params_;
 	std::unique_ptr<V4L2VideoDevice> stats_;
+	const CamssIsp *isp_ = nullptr;
 
 	/* Encoder path always, viewfinder path when the kernel has it */
 	CamssPath paths_[kNumPaths];
@@ -584,6 +597,18 @@ int CamssCameraData::init(MediaDevice *media, MediaEntity *sensor,
 			return ret;
 	}
 
+	V4L2DeviceFormat format;
+	if (int ret = params_->getFormat(&format))
+		return ret;
+	for (const CamssIsp &isp : kCamssIsps) {
+		if (format.fourcc == V4L2PixelFormat(isp.paramsFormat))
+			isp_ = &isp;
+	}
+	if (!isp_) {
+		LOG(Camss, Error) << "Unknown parameters format " << format;
+		return -ENODEV;
+	}
+
 	auto findLink = [&](const MediaEntity *source, const MediaEntity *sink) {
 		MediaLink *link = media->link(source->name(), kSourcePad,
 					      sink->name(), kSinkPad);
@@ -664,7 +689,7 @@ int CamssCameraData::loadIPA()
 	ControlInfoMap lensControls = lens ? lens->controls() : ControlInfoMap{};
 
 	ControlInfoMap ipaControls;
-	ret = ipa_->init({ tuningFile, sensor_->model() }, sensorInfo_,
+	ret = ipa_->init({ tuningFile, sensor_->model() }, isp_->version, sensorInfo_,
 			 sensor_->controls(), lensControls, &ipaControls);
 	if (ret) {
 		LOG(Camss, Error) << "Failed to initialise the camss IPA";
@@ -2585,23 +2610,23 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 	}
 
 	V4L2DeviceFormat metaFormat;
-	metaFormat.fourcc = V4L2PixelFormat(V4L2_META_FMT_QCOM_VFE46_PARAMS);
+	metaFormat.fourcc = V4L2PixelFormat(data->isp_->paramsFormat);
 	ret = data->params_->setFormat(&metaFormat);
 	if (ret)
 		return ret;
-	if (metaFormat.fourcc != V4L2PixelFormat(V4L2_META_FMT_QCOM_VFE46_PARAMS) ||
+	if (metaFormat.fourcc != V4L2PixelFormat(data->isp_->paramsFormat) ||
 	    metaFormat.planes[0].size < CAMSS_VFE46_PARAMS_MAX_SIZE) {
 		LOG(Camss, Error) << "Unexpected parameters format " << metaFormat;
 		return -EINVAL;
 	}
 
 	metaFormat = {};
-	metaFormat.fourcc = V4L2PixelFormat(V4L2_META_FMT_QCOM_VFE46_STATS);
+	metaFormat.fourcc = V4L2PixelFormat(data->isp_->statsFormat);
 	ret = data->stats_->setFormat(&metaFormat);
 	if (ret)
 		return ret;
-	if (metaFormat.fourcc != V4L2PixelFormat(V4L2_META_FMT_QCOM_VFE46_STATS) ||
-	    metaFormat.planes[0].size < kCamssStatsBufferSize) {
+	if (metaFormat.fourcc != V4L2PixelFormat(data->isp_->statsFormat) ||
+	    metaFormat.planes[0].size < data->isp_->statsSize) {
 		LOG(Camss, Error) << "Unexpected statistics format " << metaFormat;
 		return -EINVAL;
 	}

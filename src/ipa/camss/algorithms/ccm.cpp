@@ -22,7 +22,6 @@ LOG_DEFINE_CATEGORY(CamssCcm)
  * Colour correction block: 9 coefficients, then the offsets. Channels are
  * in the hardware order G, B, R for both the inputs and the outputs.
  */
-static constexpr uint32_t kCcmCoeff = 0x69c;
 static constexpr unsigned int kCcmWords = 13;
 
 int Ccm::init(IPAContext &context, const ValueNode &tuningData)
@@ -56,7 +55,8 @@ void Ccm::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
 	ccmAlgo_.queueRequest(state, frameContext.ccm, controls);
 }
 
-void Ccm::setParameters(Vfe46Params *params, const IPAFrameContext &frameContext)
+void Ccm::setParameters(const IPAContext &context, Vfe46Params *params,
+			const IPAFrameContext &frameContext)
 {
 	/* libcamera order R, G, B -> hardware order G, B, R */
 	static constexpr unsigned int hw[3] = { 1, 2, 0 };
@@ -70,14 +70,14 @@ void Ccm::setParameters(Vfe46Params *params, const IPAFrameContext &frameContext
 			words[i * 3 + j] = static_cast<uint32_t>(v) & 0xfff;
 		}
 
-	params->write(kCcmCoeff, words);
+	params->write(context.hw->ccm, words);
 }
 
 void Ccm::prepare(IPAContext &context, const uint32_t frame,
 		  IPAFrameContext &frameContext, Vfe46Params *params)
 {
 	if (!frameContext.awb.autoEnabled) {
-		setParameters(params, frameContext);
+		setParameters(context, params, frameContext);
 		return;
 	}
 
@@ -89,7 +89,7 @@ void Ccm::prepare(IPAContext &context, const uint32_t frame,
 	}
 
 	ccmAlgo_.prepare(context.activeState.ccm, frameContext.ccm, frame, ct);
-	setParameters(params, frameContext);
+	setParameters(context, params, frameContext);
 	lastCt_ = ct;
 }
 

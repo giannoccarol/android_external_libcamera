@@ -29,13 +29,6 @@ LOG_DEFINE_CATEGORY(CamssAwb)
 
 static constexpr unsigned int kDefaultLux = 500;
 
-/* Demosaic 0x5DC block: WB gains and reciprocals, Q7, 9 bits each */
-static constexpr uint32_t kDemosaicWbGain = 0x5e0;
-static constexpr uint32_t kDemosaicWbInvGain = 0x5e4;
-/* White balance block: G, B in the first word, R in the second, Q7 12 bits */
-static constexpr uint32_t kWbGain0 = 0x63c;
-static constexpr uint32_t kWbGain1 = 0x640;
-
 /* Share of each new measure in the gains */
 static constexpr double kSpeed = 0.2;
 /* The picture must be grey by one part in as many to go by its greys */
@@ -194,7 +187,7 @@ Awb::Estimate Awb::nearestWhite(const Ratios &c) const
 std::optional<Awb::Estimate> Awb::findWhite(const IPAContext &context,
 					    const Vfe46Stats &stats) const
 {
-	std::span<const Vfe46BgRegion> bg = stats.get<Vfe46BgRegion>(CAMSS_VFE46_STATS_BG);
+	std::span<const Vfe46BgRegion> bg = stats.bg();
 	const size_t num = std::min<size_t>(context.configuration.bg.hNum *
 					    context.configuration.bg.vNum, bg.size());
 	double r = 0, g = 0, b = 0, allR = 0, allG = 0, allB = 0;
@@ -315,10 +308,13 @@ void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	double r = frameContext.awb.gains.r() / frameContext.awb.gains.g();
 	double b = frameContext.awb.gains.b() / frameContext.awb.gains.g();
 
-	params->write(kDemosaicWbGain,
-		      1U << 31 | q7(b, 9) << 15 | 9U << 9 | q7(r, 9));
-	params->write(kDemosaicWbInvGain,
-		      q7(1.0 / b, 9) << 15 | q7(1.0 / r, 9));
+	/* Demosaic: gains and reciprocals, Q7, 9 bits each */
+	const uint32_t demosaic[] = {
+		1U << 31 | q7(b, 9) << 15 | 9U << 9 | q7(r, 9),
+		q7(1.0 / b, 9) << 15 | q7(1.0 / r, 9),
+	};
+	params->write(context.hw->demosaicWb, demosaic);
+
 	/*
 	 * The digital gain the AGC asks for beyond the sensor's analogue gain
 	 * goes through the white balance gains, which follow the statistics
@@ -337,8 +333,12 @@ void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	frameContext.digitalGain = d;
 	d *= frameContext.awb.gains.g();
 
-	params->write(kWbGain0, q7(b * d, 12) << 16 | q7(d, 12));
-	params->write(kWbGain1, q7(r * d, 12));
+	/* White balance: B and G in the first word, R in the second, Q7 12 bits */
+	const uint32_t wb[] = {
+		q7(b * d, 12) << 16 | q7(d, 12),
+		q7(r * d, 12),
+	};
+	params->write(context.hw->wbGain, wb);
 }
 
 void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,

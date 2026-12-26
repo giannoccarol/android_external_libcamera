@@ -61,7 +61,7 @@ Range bgRange(const IPAContext &context, const Rectangle &window)
 BgMeans bgMeans(const IPAContext &context, const Vfe46Stats &stats,
 		bool skipExtremes, const Rectangle &window)
 {
-	std::span<const Vfe46BgRegion> bg = stats.get<Vfe46BgRegion>(CAMSS_VFE46_STATS_BG);
+	std::span<const Vfe46BgRegion> bg = stats.bg();
 	const int columns = context.configuration.bg.hNum;
 	unsigned int num = columns * context.configuration.bg.vNum;
 	double r = 0, g = 0, b = 0;
@@ -109,7 +109,7 @@ BgMeans bgMeans(const IPAContext &context, const Vfe46Stats &stats,
 std::vector<double> bgLuminance(const IPAContext &context, const Vfe46Stats &stats,
 				const RGB<double> &gains)
 {
-	std::span<const Vfe46BgRegion> bg = stats.get<Vfe46BgRegion>(CAMSS_VFE46_STATS_BG);
+	std::span<const Vfe46BgRegion> bg = stats.bg();
 	const size_t num = std::min<size_t>(context.configuration.bg.hNum *
 					    context.configuration.bg.vNum, bg.size());
 	std::vector<double> luminance(num, 0.0);

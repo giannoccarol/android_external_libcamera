@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
- * Qualcomm CAMSS VFE 4.6 hardware ISP image processing algorithms
+ * Qualcomm CAMSS VFE 4.6 and 4.4 hardware ISP image processing algorithms
  */
 
 #include <algorithm>
@@ -14,6 +14,7 @@
 
 #include <libcamera/base/file.h>
 #include <libcamera/base/log.h>
+#include <libcamera/base/utils.h>
 
 #include <libcamera/control_ids.h>
 #include <libcamera/ipa/camss_ipa_interface.h>
@@ -45,7 +46,8 @@ class IPACamss : public IPACamssInterface, public Module
 public:
 	IPACamss();
 
-	int init(const IPASettings &settings, const IPACameraSensorInfo &sensorInfo,
+	int init(const IPASettings &settings, const uint32_t vfeVersion,
+		 const IPACameraSensorInfo &sensorInfo,
 		 const ControlInfoMap &sensorControls,
 		 const ControlInfoMap &lensControls,
 		 ControlInfoMap *ipaControls) override;
@@ -88,11 +90,18 @@ std::string IPACamss::logPrefix() const
 }
 
 int IPACamss::init(const IPASettings &settings,
+		   const uint32_t vfeVersion,
 		   const IPACameraSensorInfo &sensorInfo,
 		   const ControlInfoMap &sensorControls,
 		   const ControlInfoMap &lensControls,
 		   ControlInfoMap *ipaControls)
 {
+	context_.hw = ispHw(vfeVersion);
+	if (!context_.hw) {
+		LOG(IPACamss, Error) << "Unknown VFE version " << utils::hex(vfeVersion);
+		return -ENODEV;
+	}
+
 	context_.sensorInfo = sensorInfo;
 	context_.sensorControls = sensorControls;
 	context_.lensControls = lensControls;
@@ -292,7 +301,7 @@ void IPACamss::processStats(const uint32_t frame, const uint32_t bufferId,
 	const auto buffer = buffers_.find(bufferId);
 	std::optional<Vfe46Stats> stats;
 	if (buffer != buffers_.end())
-		stats.emplace(buffer->second.planes()[0]);
+		stats.emplace(buffer->second.planes()[0], *context_.hw);
 
 	std::tie(frameContext.sensor.exposure, frameContext.sensor.gain) =
 		agc::extractControls(sensorControls, context_.camHelper.get());

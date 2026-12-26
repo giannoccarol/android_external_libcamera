@@ -1,14 +1,19 @@
 /* SPDX-License-Identifier: ((GPL-2.0+ WITH Linux-syscall-note) OR MIT) */
 /*
- * Qualcomm CAMSS VFE 4.6 (MSM8994) ISP parameters and statistics
+ * Qualcomm CAMSS VFE 4.6 (MSM8994) and VFE 4.4 (MSM8992) ISP parameters and
+ * statistics
  *
- * The VFE 4.6 PIX line runs Bayer input through the image processing
+ * The PIX line runs Bayer input through the image processing
  * blocks. Userspace programs those blocks through the parameters node with
  * records: register runs, masked register writes and DMI (block memory)
  * table uploads, confined to the ISP block windows. Records queued before
  * streaming starts form the initial state; records queued while streaming
  * are applied as they arrive, or in the frame before the image they name, and
  * latched at the next frame boundary.
+ *
+ * The two versions use the same records, with the register offsets, the DMI
+ * banks and the statistics records of each: the format of the nodes,
+ * V4L2_META_FMT_QCOM_VFE44_* or V4L2_META_FMT_QCOM_VFE46_*, tells which.
  */
 
 #ifndef _UAPI_LINUX_QCOM_CAMSS_VFE46_H
@@ -75,6 +80,9 @@ enum camss_vfe46_stats_type {
 	CAMSS_VFE46_STATS_IHIST,
 	CAMSS_VFE46_STATS_BHIST,
 	CAMSS_VFE46_STATS_NUM,
+	/* VFE 4.4 has other engines in two places */
+	CAMSS_VFE44_STATS_BE = CAMSS_VFE46_STATS_HDR_BE,
+	CAMSS_VFE44_STATS_AWB = CAMSS_VFE46_STATS_HDR_BHIST,
 };
 
 #define CAMSS_VFE46_STATS_VERSION	1

@@ -30,11 +30,8 @@ LOG_DEFINE_CATEGORY(CamssLsc)
  * and the bank of the tables the block reads. A bank is two RAMs of 221
  * words, Gr and R then Gb and B, 13 bits each at Q10, the green one high.
  */
-static constexpr uint32_t kRolloffCfg = 0x5a0;
 static constexpr uint32_t kRolloffGrid = 11u << 24 | 15u << 18;
 static constexpr uint32_t kRolloffBankBit = 1u << 16;
-static constexpr uint32_t kRolloffRamRed[] = { 0x1d, 0x21 };
-static constexpr uint32_t kRolloffRamBlue[] = { 0x1e, 0x22 };
 
 /* Frames between two tables that only follow the colour of the light */
 static constexpr uint32_t kMinInterval = 8;
@@ -166,7 +163,8 @@ Lsc::Mesh Lsc::meshFor(unsigned int ct) const
 	return mesh;
 }
 
-void Lsc::writeMesh(const Mesh &mesh, unsigned int bank, Vfe46Params *params) const
+void Lsc::writeMesh(const IspHw &hw, const Mesh &mesh, unsigned int bank,
+		    Vfe46Params *params) const
 {
 	auto q10 = [](float gain) {
 		return static_cast<uint32_t>(std::clamp<long>(std::lround(gain * 1024), 0, 8191));
@@ -178,8 +176,8 @@ void Lsc::writeMesh(const Mesh &mesh, unsigned int bank, Vfe46Params *params) co
 		blue[n] = q10(mesh[2][n]) << 13 | q10(mesh[3][n]);
 	}
 
-	params->dmi32(kRolloffRamRed[bank], red);
-	params->dmi32(kRolloffRamBlue[bank], blue);
+	params->dmi32(hw.rolloffRamRed[bank], red);
+	params->dmi32(hw.rolloffRamBlue[bank], blue);
 }
 
 void Lsc::queueRequest([[maybe_unused]] IPAContext &context,
@@ -221,7 +219,7 @@ void Lsc::prepare(IPAContext &context, const uint32_t frame,
 	if (!enabled_)
 		for (auto &channel : mesh)
 			std::fill(channel.begin(), channel.end(), 1.0f);
-	writeMesh(mesh, state.bank, params);
+	writeMesh(*context.hw, mesh, state.bank, params);
 	changed_ = false;
 
 	map_.resize(4 * kNodes);
@@ -229,7 +227,7 @@ void Lsc::prepare(IPAContext &context, const uint32_t frame,
 		for (unsigned int c = 0; c < 4; c++)
 			map_[4 * n + c] = std::max(mesh[c][n], 1.0f);
 
-	params->write(kRolloffCfg, kRolloffGrid | (state.bank ? kRolloffBankBit : 0));
+	params->write(context.hw->rolloff, kRolloffGrid | (state.bank ? kRolloffBankBit : 0));
 
 	state.ct = ct;
 	state.valid = true;

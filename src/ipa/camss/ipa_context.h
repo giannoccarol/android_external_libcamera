@@ -23,6 +23,8 @@
 #include <libipa/ccm.h>
 #include <libipa/fc_queue.h>
 
+#include "hw.h"
+
 namespace libcamera {
 
 namespace ipa::camss {
@@ -155,6 +157,7 @@ struct IPAContext {
 	{
 	}
 
+	const IspHw *hw = nullptr;
 	IPACameraSensorInfo sensorInfo;
 	IPASessionConfiguration configuration;
 	IPAActiveState activeState;

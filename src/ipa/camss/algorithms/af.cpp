@@ -35,38 +35,9 @@ namespace ipa::camss::algorithms {
 
 LOG_DEFINE_CATEGORY(CamssAf)
 
-/*
- * BF region record, 80 bytes, regions in row-major order. Channels are
- * R, B, Gr, Gb throughout.
- */
-struct BfRegion {
-	/* Pixel sums over the pixels whose focus value is >= fv_min */
-	uint32_t sum[4];
-	/* Focus value sums over the same pixels, 64-bit (lo, hi) */
-	uint32_t sharpness[4][2];
-	struct {
-		/* Focus sum independent of fv_min (likely per-line maxima) */
-		uint32_t focus;
-		/* [31:8] number of pixels with focus value >= fv_min */
-		uint32_t count;
-	} line[4];
-};
-static_assert(sizeof(BfRegion) == 80);
-
-/* BF configuration registers */
-static constexpr uint32_t kBfOffset = 0x9e8;	/* v[31:16], h[15:0] */
-static constexpr uint32_t kBfNum = 0x9ec;	/* v_num - 1, h_num - 1 */
-static constexpr uint32_t kBfSize = 0x9f0;	/* height - 1, width - 1 */
-
-/* Grid programmed over the focus window */
-static constexpr unsigned int kGridH = 4;
-static constexpr unsigned int kGridV = 4;
-
-/* Largest region the hardware was seen to handle (one 834x624 region) */
-static constexpr unsigned int kMaxRegionW = 832;
-static constexpr unsigned int kMaxRegionH = 624;
-static constexpr unsigned int kMinRegionW = 64;
-static constexpr unsigned int kMinRegionH = 48;
+/* Smallest focus window */
+static constexpr unsigned int kMinWindowW = 256;
+static constexpr unsigned int kMinWindowH = 192;
 
 int Af::init(IPAContext &context, const ValueNode &tuningData)
 {
@@ -112,6 +83,8 @@ int Af::configure(IPAContext &context,
 	analogCrop_.x -= context.sensorInfo.activeArea.x;
 	analogCrop_.y -= context.sensorInfo.activeArea.y;
 	inputSize_ = context.configuration.sensor.outputSize;
+	grid_ = context.hw->bfGrid;
+	maxRegion_ = { context.hw->bfMaxWidth, context.hw->bfMaxHeight };
 
 	if (!enabled_) {
 		LOG(CamssAf, Info) << "No lens, autofocus disabled";
@@ -172,14 +145,15 @@ bool Af::setWindow(const Rectangle &window)
 		h = window.height * ih / ah;
 	}
 
-	/* Even region sizes within what the hardware was seen to handle */
-	int rw = std::clamp<int>(w / kGridH, kMinRegionW, kMaxRegionW) & ~1;
-	int rh = std::clamp<int>(h / kGridV, kMinRegionH, kMaxRegionH) & ~1;
+	/* Even region sizes within what the hardware handles */
+	const int n = grid_;
+	int rw = std::clamp<int>(w / n, kMinWindowW / n, maxRegion_.width) & ~1;
+	int rh = std::clamp<int>(h / n, kMinWindowH / n, maxRegion_.height) & ~1;
 	/* The h offset must be at least 8 and the v offset at least 2 */
-	rw = std::min<int>(rw, ((iw - 16) / kGridH) & ~1);
-	rh = std::min<int>(rh, ((ih - 8) / kGridV) & ~1);
-	w = rw * kGridH;
-	h = rh * kGridV;
+	rw = std::min<int>(rw, ((iw - 16) / n) & ~1);
+	rh = std::min<int>(rh, ((ih - 8) / n) & ~1);
+	w = rw * n;
+	h = rh * n;
 	int x = std::clamp(cx - w / 2, 8, iw - 8 - w) & ~1;
 	int y = std::clamp(cy - h / 2, 4, ih - 4 - h) & ~1;
 
@@ -193,7 +167,7 @@ bool Af::setWindow(const Rectangle &window)
 	return true;
 }
 
-void Af::prepare([[maybe_unused]] IPAContext &context,
+void Af::prepare(IPAContext &context,
 		 const uint32_t frame,
 		 [[maybe_unused]] IPAFrameContext &frameContext,
 		 Vfe46Params *params)
@@ -203,9 +177,20 @@ void Af::prepare([[maybe_unused]] IPAContext &context,
 		return;
 
 	/* Runs after Base, so this overrides the ROI in the block state */
-	params->write(kBfOffset, (bfRegion_.y << 16) | bfRegion_.x);
-	params->write(kBfNum, ((kGridV - 1) << 16) | (kGridH - 1));
-	params->write(kBfSize, ((bfRegion_.height - 1) << 16) | (bfRegion_.width - 1));
+	const uint32_t offset = bfRegion_.y << 16 | bfRegion_.x;
+	const uint32_t w = bfRegion_.width - 1, h = bfRegion_.height - 1;
+	const uint32_t last = grid_ - 1;
+	if (context.hw->version == kVfe44) {
+		const uint32_t roi[] = {
+			offset, last << 28 | last << 21 | h << 12 | w,
+		};
+		params->write(context.hw->bf, roi);
+	} else {
+		const uint32_t roi[] = {
+			offset, last << 16 | last, h << 16 | w,
+		};
+		params->write(context.hw->bf, roi);
+	}
 	bfPending_ = false;
 
 	/* Statistics of the frames before the new grid applies don't count */
@@ -272,7 +257,7 @@ void Af::finishScan(IPAContext &context)
 	 * rested instead of parking it at a random position.
 	 */
 	double pixels = static_cast<double>(bfRegion_.width) * bfRegion_.height *
-			kGridH * kGridV;
+			grid_ * grid_;
 	bool ok = best_ > 0 && best_ >= minSharpness_ * pixels &&
 		  (best_ - worst_) / best_ >= minContrast_;
 	if (ok)
@@ -284,14 +269,13 @@ void Af::finishScan(IPAContext &context)
 
 double Af::measure(const IPAContext &context, const Vfe46Stats *stats) const
 {
-	std::span<const BfRegion> bf = stats->get<BfRegion>(CAMSS_VFE46_STATS_BF);
+	const std::span<const Vfe46BfRegion> bf = stats->bf();
 	/* The slot holds more records than the grid writes */
-	if (bf.size() < kGridH * kGridV)
+	if (bf.size() < grid_ * grid_)
 		return 0.0;
 
 	double sharpness = 0;
-	for (unsigned int z = 0; z < kGridH * kGridV; z++) {
-		const BfRegion &r = bf[z];
+	for (const Vfe46BfRegion &r : bf.first(grid_ * grid_)) {
 		/* Gr and Gb */
 		for (unsigned int c = 2; c < 4; c++)
 			sharpness += static_cast<double>(r.sharpness[c][0] |

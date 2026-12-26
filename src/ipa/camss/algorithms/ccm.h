@@ -32,7 +32,8 @@ public:
 		     ControlList &metadata) override;
 
 private:
-	void setParameters(Vfe46Params *params, const IPAFrameContext &frameContext);
+	void setParameters(const IPAContext &context, Vfe46Params *params,
+			   const IPAFrameContext &frameContext);
 
 	/* 12-bit signed Q7 coefficients */
 	CcmAlgorithm<Q<5, 7>> ccmAlgo_;
