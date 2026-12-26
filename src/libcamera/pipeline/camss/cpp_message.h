@@ -28,10 +28,11 @@ struct CppSharpenWords {
  * scaling, rotation or temporal filtering; wavelet noise reduction when
  * denoise is given, sharpening after it when sharpen is. The stripe read and
  * write pointers hold offsets into the frame (luma at 0, chroma at
- * stride * height); the kernel adds the buffer addresses.
+ * stride * lumaLines, which the buffers of a video encoder pad past the
+ * height); the kernel adds the buffer addresses.
  */
 std::vector<uint32_t> cppFrameMessage(unsigned int width, unsigned int height,
-				      unsigned int stride,
+				      unsigned int stride, unsigned int lumaLines,
 				      const CppDenoiseWords *denoise,
 				      const CppSharpenWords *sharpen = nullptr);
 

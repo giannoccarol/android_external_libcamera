@@ -71,7 +71,7 @@ struct Axis {
 class Plane
 {
 public:
-	Plane(bool luma, int width, int height, int stride);
+	Plane(bool luma, int width, int height, int stride, int lumaLines);
 
 	unsigned int numStripes() const { return widthMcus_ * heightMcus_; }
 	void stripe(int i, int j, uint32_t *m) const;
@@ -99,7 +99,7 @@ private:
 	bool bfCrop_, asfCrop_, stateCrop_;
 };
 
-Plane::Plane(bool luma, int width, int height, int stride)
+Plane::Plane(bool luma, int width, int height, int stride, int lumaLines)
 	: luma_(luma), bpp_(luma ? 1 : 2), stride_(stride)
 {
 	/* A chroma pixel is one CbCr pair; the byte stride stays */
@@ -112,7 +112,7 @@ Plane::Plane(bool luma, int width, int height, int stride)
 		srcAddr_ = dstAddr_ = tmpAddr_ = 0;
 	} else {
 		maxDstStripeH_ = ((scanline >> 1) + 1) & ~1;
-		srcAddr_ = dstAddr_ = stride * scanline;
+		srcAddr_ = dstAddr_ = stride * lumaLines;
 		tmpAddr_ = stride * height;
 	}
 
@@ -304,16 +304,17 @@ void Plane::cfgWords(bool denoise, bool sharpen, uint32_t *w) const
 } /* namespace */
 
 std::vector<uint32_t> cppFrameMessage(unsigned int width, unsigned int height,
-				      unsigned int stride,
+				      unsigned int stride, unsigned int lumaLines,
 				      const CppDenoiseWords *denoise,
 				      const CppSharpenWords *sharpen)
 {
-	if (!width || !height || (width | height) & 1 || stride < width)
+	if (!width || !height || (width | height) & 1 || stride < width ||
+	    lumaLines < height)
 		return {};
 
 	Plane planes[2] = {
-		Plane(true, width, height, stride),
-		Plane(false, width, height, stride),
+		Plane(true, width, height, stride, lumaLines),
+		Plane(false, width, height, stride, lumaLines),
 	};
 
 	const unsigned int n = planes[0].numStripes() + planes[1].numStripes();
