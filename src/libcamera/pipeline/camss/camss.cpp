@@ -1653,11 +1653,15 @@ void CamssCameraData::imageBufferReady(FrameBuffer *buffer)
 
 	/*
 	 * The VFE stamps buffers at write-master done, the end of the frame,
-	 * whichever path wrote them.
+	 * whichever path wrote them. A picture can be of an earlier frame than
+	 * the preview beside it: with the time of the later one, the times of
+	 * the preview go up from each request to the next.
 	 */
 	ControlList &metadata = request->_d()->metadata();
-	if (!cancelled && !metadata.contains(controls::SensorTimestamp.id()))
-		metadata.set(controls::SensorTimestamp, buffer->metadata().timestamp);
+	const int64_t timestamp = buffer->metadata().timestamp;
+	if (!cancelled &&
+	    metadata.get(controls::SensorTimestamp).value_or(0) < timestamp)
+		metadata.set(controls::SensorTimestamp, timestamp);
 
 	/* The OV5648's first frame is overexposed whatever is programmed. */
 	if (!cancelled && buffer->metadata().sequence == 0 &&
