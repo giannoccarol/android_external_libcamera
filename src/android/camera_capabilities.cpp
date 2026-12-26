@@ -1691,6 +1691,19 @@ int CameraCapabilities::initializeStaticMetadata()
 					  data);
 	}
 
+	/* Sharpening modes. */
+	if (controlsInfo.count(&controls::Sharpness)) {
+		const std::vector<uint8_t> modes = {
+			ANDROID_EDGE_MODE_OFF,
+			ANDROID_EDGE_MODE_FAST,
+			ANDROID_EDGE_MODE_HIGH_QUALITY,
+		};
+		staticMetadata_->addEntry(ANDROID_EDGE_AVAILABLE_EDGE_MODES, modes);
+		availableCharacteristicsKeys_.insert(ANDROID_EDGE_AVAILABLE_EDGE_MODES);
+		availableRequestKeys_.insert(ANDROID_EDGE_MODE);
+		availableResultKeys_.insert(ANDROID_EDGE_MODE);
+	}
+
 	/* Distortion correction is not implemented. */
 	{
 		std::vector<uint8_t> data = {
@@ -2128,6 +2141,11 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplatePreview() con
 		requestTemplate->addEntry(ANDROID_COLOR_CORRECTION_MODE, colourMode);
 	}
 
+	if (availableRequestKeys_.count(ANDROID_EDGE_MODE)) {
+		uint8_t edgeMode = ANDROID_EDGE_MODE_FAST;
+		requestTemplate->addEntry(ANDROID_EDGE_MODE, edgeMode);
+	}
+
 	if (availableRequestKeys_.count(ANDROID_TONEMAP_MODE)) {
 		uint8_t tonemapMode = ANDROID_TONEMAP_MODE_FAST;
 		requestTemplate->addEntry(ANDROID_TONEMAP_MODE, tonemapMode);
@@ -2189,6 +2207,11 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateStill() const
 		    ANDROID_NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
 		uint8_t noiseReduction = ANDROID_NOISE_REDUCTION_MODE_HIGH_QUALITY;
 		stillTemplate->updateEntry(ANDROID_NOISE_REDUCTION_MODE, noiseReduction);
+	}
+
+	if (availableRequestKeys_.count(ANDROID_EDGE_MODE)) {
+		uint8_t edgeMode = ANDROID_EDGE_MODE_HIGH_QUALITY;
+		stillTemplate->updateEntry(ANDROID_EDGE_MODE, edgeMode);
 	}
 
 	/* Raw frames need the map to be developed */

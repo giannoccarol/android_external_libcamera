@@ -74,6 +74,7 @@
 #include "libcamera/internal/v4l2_videodevice.h"
 
 #include "cpp_message.h"
+#include "cpp_tuning.h"
 #include "flash_light.h"
 #include "sensor_exposure.h"
 
@@ -196,8 +197,8 @@ struct CamssPath {
 	StreamConfiguration config;
 
 	/*
-	 * Noise reduction in the CPP: the VFE writes internal buffers, the
-	 * CPP filters each into the request's buffer.
+	 * Noise reduction and sharpening in the CPP: the VFE writes internal
+	 * buffers, the CPP filters each into the request's buffer.
 	 */
 	bool cpp = false;
 	std::vector<std::unique_ptr<FrameBuffer>> cppBuffers;
@@ -273,6 +274,15 @@ const camss::CppDenoiseWords &CamssCppDenoise::forGain(double gain) const
 	return entries[best].second;
 }
 
+/* What the CPP makes of an image */
+struct CamssFilter {
+	bool denoise = true;
+	/* 1.0 as the tuning has it, 0.0 none */
+	double sharpness = 1.0;
+	/* A picture to keep, not one of a preview or of a video */
+	bool still = false;
+};
+
 /* A sensor mode: a frame size, and a frame interval set after the format */
 struct CamssSensorMode {
 	Size size;
@@ -321,7 +331,9 @@ struct CamssFrameInfo {
 
 	/* The middle of each image to enlarge, for the zooms that take it */
 	std::array<Rectangle, kNumPixPaths> enlarge;
-	bool denoise;
+	CamssFilter filter;
+	/* Its picture, not filtered yet: that takes the gain it was taken with */
+	FrameBuffer *unfiltered;
 };
 
 class CamssCameraData : public Camera::Private
@@ -368,6 +380,7 @@ public:
 	void cancelPending();
 
 	void imageBufferReady(FrameBuffer *buffer);
+	void finishImage(FrameBuffer *buffer);
 	void imagesDone(CamssFrameInfo &info);
 	void paramsBufferReady(FrameBuffer *buffer);
 	void statsBufferReady(FrameBuffer *buffer);
@@ -436,7 +449,7 @@ public:
 	/* The part of the picture asked for, and what it takes of the CPU */
 	Rectangle zoom_;
 	std::array<Rectangle, kNumPixPaths> enlarge_;
-	bool denoise_ = true;
+	CamssFilter filter_;
 
 	bool rawStreaming_ = false;
 	unsigned int rawQueued_ = 0;
@@ -463,14 +476,23 @@ public:
 	bool running_;
 	bool videoStreaming_;
 
-	/* CPP noise reduction: the device, the sensor's tables, the last gain */
+	/*
+	 * Noise reduction and sharpening in the CPP: the device, the tuning of
+	 * the sensor or only its noise reduction tables, the last gain.
+	 */
 	int cppFd_ = -1;
+	camss::CppTuning cppTuning_;
 	CamssCppDenoise cppDenoise_;
 	double cppGain_ = 1.0;
+	double cppContrast_ = 1.0;
+	bool hasCpp() const
+	{
+		return cppFd_ >= 0 && (!cppTuning_.empty() || !cppDenoise_.entries.empty());
+	}
 	int runCpp(CamssPath &path, FrameBuffer *in, const SharedFD &out,
-		   uint32_t outOffset, bool denoise);
+		   uint32_t outOffset, const CamssFilter &filter);
 	int filterImage(CamssPath &path, FrameBuffer *in, FrameBuffer *out,
-			const Rectangle &enlarge, bool denoise);
+			const Rectangle &enlarge, const CamssFilter &filter);
 	int allocateScratch(CamssPath &path);
 	void freeScratch(CamssPath &path);
 };
@@ -671,15 +693,16 @@ int CamssCameraData::loadIPA()
 		return ret;
 	}
 
-	updateControls(ipaControls);
-
-	/* CPP noise reduction, when the kernel has the CPP and the tuning has the tables */
-	std::string dir = tuningFile.substr(0, tuningFile.rfind('/') + 1);
-	if (!cppDenoise_.load(dir + sensor_->model() + "-cpp-wnr.bin")) {
+	/* The CPP filters the images, when the kernel has it and there is a tuning */
+	const std::string cppTuning = tuningFile.substr(0, tuningFile.rfind('/') + 1) +
+				      sensor_->model() + "-cpp";
+	if (!cppTuning_.load(cppTuning + ".yaml") || !cppDenoise_.load(cppTuning + "-wnr.bin")) {
 		cppFd_ = ::open("/dev/qcom-cpp", O_RDWR | O_CLOEXEC);
 		if (cppFd_ < 0)
 			LOG(Camss, Info) << "No CPP: " << strerror(errno);
 	}
+
+	updateControls(ipaControls);
 
 	return 0;
 }
@@ -1391,6 +1414,8 @@ void CamssCameraData::updateControls(const ControlInfoMap &ipaControls)
 		    ControlValue(controls::draft::NoiseReductionModeFast),
 		    ControlValue(controls::draft::NoiseReductionModeHighQuality) } },
 		ControlValue(controls::draft::NoiseReductionModeFast));
+	if (cppFd_ >= 0 && !cppTuning_.empty())
+		controls[&controls::Sharpness] = ControlInfo(0.0f, 2.0f, 1.0f);
 
 	controlInfo_ = ControlInfoMap(std::move(controls), controls::controls);
 }
@@ -1417,7 +1442,8 @@ CamssFrameInfo *CamssCameraData::prepareFrameInfo(Request *request)
 	info.queued = false;
 	info.light = 0;
 	info.enlarge = {};
-	info.denoise = true;
+	info.filter = {};
+	info.unfiltered = nullptr;
 
 	return &info;
 }
@@ -1473,13 +1499,33 @@ void CamssCameraData::cancelPending()
 }
 
 int CamssCameraData::runCpp(CamssPath &path, FrameBuffer *in, const SharedFD &out,
-			    uint32_t outOffset, bool denoise)
+			    uint32_t outOffset, const CamssFilter &filter)
 {
 	const StreamConfiguration &cfg = path.config;
-	const camss::CppDenoiseWords &words = cppDenoise_.forGain(cppGain_);
+
+	LOG(Camss, Debug)
+		<< "Filter " << cfg.size << (filter.still ? ", a picture" : "")
+		<< ", gain " << cppGain_ << ", contrast " << cppContrast_;
+
+	std::optional<camss::CppDenoiseWords> denoise;
+	if (filter.denoise) {
+		const double scale = static_cast<double>(path.compose.width) /
+				     sensorInfo_.analogCrop.width;
+		denoise = cppTuning_.empty() ? cppDenoise_.forGain(cppGain_)
+					     : cppTuning_.denoise(cppGain_, scale, cppContrast_);
+	}
+
+	std::optional<camss::CppSharpenWords> sharpen;
+	if (filter.sharpness > 0 && !cppTuning_.empty()) {
+		const double scale = static_cast<double>(path.compose.width) /
+				     sensorInfo_.outputSize.width;
+		sharpen = cppTuning_.sharpen(cppGain_, filter.still, scale, filter.sharpness);
+	}
+
 	std::vector<uint32_t> msg = camss::cppFrameMessage(cfg.size.width, cfg.size.height,
 							   cfg.stride,
-							   denoise ? &words : nullptr);
+							   denoise ? &*denoise : nullptr,
+							   sharpen ? &*sharpen : nullptr);
 	if (msg.empty())
 		return -EINVAL;
 
@@ -1527,16 +1573,16 @@ void CamssCameraData::freeScratch(CamssPath &path)
 	path.scratchFd = SharedFD();
 }
 
-/* Noise reduction, and the part of the zoom that the VFE can't do */
+/* Noise reduction and sharpening, and the part of the zoom that the VFE can't do */
 int CamssCameraData::filterImage(CamssPath &path, FrameBuffer *in, FrameBuffer *out,
-				 const Rectangle &enlarge, bool denoise)
+				 const Rectangle &enlarge, const CamssFilter &filter)
 {
 	const FrameBuffer::Plane &plane = out->planes()[0];
 
 	if (enlarge.isNull() || (!path.scratch && allocateScratch(path)))
-		return runCpp(path, in, plane.fd, plane.offset, denoise);
+		return runCpp(path, in, plane.fd, plane.offset, filter);
 
-	int ret = runCpp(path, in, path.scratchFd, 0, denoise);
+	int ret = runCpp(path, in, path.scratchFd, 0, filter);
 	if (ret)
 		return ret;
 
@@ -1585,8 +1631,24 @@ void CamssCameraData::imageBufferReady(FrameBuffer *buffer)
 			newestImage_ = std::max(newestImage_, timestamp);
 			matchStats();
 		}
+
+		/*
+		 * The preview does with the gain of the frame before, which is
+		 * next to the same. A picture can have one of its own, with a
+		 * light or an exposure by hand.
+		 */
+		if (info && info->filter.still && !info->metadataDone &&
+		    paths_[kPathEnc].cppTargets.count(buffer)) {
+			info->unfiltered = buffer;
+			return;
+		}
 	}
 
+	finishImage(buffer);
+}
+
+void CamssCameraData::finishImage(FrameBuffer *buffer)
+{
 	/* An internal buffer: filter it into the request's buffer */
 	for (CamssPath &path : paths_) {
 		auto it = path.cppTargets.find(buffer);
@@ -1604,10 +1666,13 @@ void CamssCameraData::imageBufferReady(FrameBuffer *buffer)
 
 		if (md.status == FrameMetadata::FrameSuccess) {
 			const CamssFrameInfo *outInfo = findFrameInfo(out->request());
+			CamssFilter filter = outInfo ? outInfo->filter : CamssFilter{};
+			/* The preview beside a picture stays as it was */
+			filter.still = filter.still && &path == &paths_[kPathEnc];
 			int ret = filterImage(path, buffer, out,
 					      outInfo ? outInfo->enlarge[&path - paths_]
 						      : Rectangle{},
-					      !outInfo || outInfo->denoise);
+					      filter);
 			if (ret) {
 				LOG(Camss, Error) << "CPP failed: " << strerror(-ret);
 				outMd.status = FrameMetadata::FrameError;
@@ -2029,8 +2094,13 @@ void CamssCameraData::queueFrame(CamssFrameInfo &info)
 
 	const auto &noise = request->controls().get(controls::draft::NoiseReductionMode);
 	if (noise)
-		denoise_ = *noise != controls::draft::NoiseReductionModeOff;
-	info.denoise = denoise_;
+		filter_.denoise = *noise != controls::draft::NoiseReductionModeOff;
+	const auto &sharpness = request->controls().get(controls::Sharpness);
+	if (sharpness)
+		filter_.sharpness = std::clamp(*sharpness, 0.0f, 2.0f);
+	info.filter = filter_;
+	info.filter.still =
+		request->controls().get(controls::draft::StillCapture).value_or(false);
 
 	const auto &flash = request->controls().get(controls::draft::FlashMode);
 	if (flash)
@@ -2138,14 +2208,18 @@ void CamssCameraData::metadataReady(unsigned int frame, const ControlList &metad
 	info.request->_d()->metadata().merge(metadata);
 	info.metadataDone = true;
 
-	/* The CPP filters by the total gain of the newest frame */
+	/* The CPP filters by the total gain of the newest frame, and its curve */
 	const auto again = metadata.get(controls::AnalogueGain);
 	if (again) {
 		const auto dgain = metadata.get(controls::DigitalGain);
 		cppGain_ = *again * (dgain ? *dgain : 1.0);
 	}
+	cppContrast_ = metadata.get(controls::draft::ShadowContrast).value_or(1.0f);
 
-	tryComplete(&info);
+	if (info.unfiltered)
+		finishImage(std::exchange(info.unfiltered, nullptr));
+	else
+		tryComplete(&info);
 }
 
 void CamssCameraData::setSensorControls(unsigned int frame,
@@ -2622,7 +2696,7 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 	data->sensorInfo_ = ipaConfig.sensorInfo;
 	data->zoom_ = {};
 	data->enlarge_ = {};
-	data->denoise_ = true;
+	data->filter_ = {};
 
 	ipaConfig.sensorControls = data->sensor_->controls();
 	if (CameraLens *lens = data->sensor_->focusLens())
@@ -2708,8 +2782,7 @@ int PipelineHandlerCamss::allocateBuffers(Camera *camera)
 		unsigned int count = std::max(cfg.bufferCount, kCamssBufferCount);
 
 		/* NV12 streams, previews and stills alike, go through the CPP */
-		path.cpp = data->cppFd_ >= 0 && !data->cppDenoise_.entries.empty() &&
-			   cfg.pixelFormat == formats::NV12;
+		path.cpp = data->hasCpp() && cfg.pixelFormat == formats::NV12;
 		if (path.cpp) {
 			ret = path.video->allocateBuffers(std::min(count, kCamssCppBufferCount),
 							  &path.cppBuffers);
@@ -2719,7 +2792,7 @@ int PipelineHandlerCamss::allocateBuffers(Camera *camera)
 			} else {
 				for (const std::unique_ptr<FrameBuffer> &b : path.cppBuffers)
 					path.cppFree.push(b.get());
-				LOG(Camss, Info) << "CPP noise reduction on " << cfg.toString();
+				LOG(Camss, Info) << "CPP filters on " << cfg.toString();
 				continue;
 			}
 		}

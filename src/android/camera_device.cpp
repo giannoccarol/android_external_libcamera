@@ -1365,6 +1365,11 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 			     std::min<int32_t>(entry.data.u8[0],
 					       controls::draft::NoiseReductionModeHighQuality));
 
+	if (supported.count(controls::Sharpness.id()) &&
+	    settings.getEntry(ANDROID_EDGE_MODE, &entry))
+		controls.set(controls::Sharpness,
+			     entry.data.u8[0] == ANDROID_EDGE_MODE_OFF ? 0.0f : 1.0f);
+
 	if (supported.count(controls::LensShadingCorrectionEnable.id()) &&
 	    settings.getEntry(ANDROID_SHADING_MODE, &entry))
 		controls.set(controls::LensShadingCorrectionEnable,
@@ -2391,6 +2396,9 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 		value = ANDROID_NOISE_REDUCTION_MODE_OFF;
 		resultMetadata->addEntry(ANDROID_NOISE_REDUCTION_MODE, value);
 	}
+
+	if (supported.count(controls::Sharpness.id()))
+		echo(ANDROID_EDGE_MODE, ANDROID_EDGE_MODE_FAST);
 
 	value = ANDROID_DISTORTION_CORRECTION_MODE_OFF;
 	resultMetadata->addEntry(ANDROID_DISTORTION_CORRECTION_MODE, value);
