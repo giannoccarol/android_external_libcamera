@@ -28,6 +28,8 @@ constexpr unsigned int kStripeSize = 48;
 constexpr unsigned int kPlaneBase = 478;
 constexpr unsigned int kDenoiseBase = 331;
 constexpr unsigned int kDenoiseWords = 21;
+constexpr unsigned int kSharpenTables = 11;
+constexpr unsigned int kSharpenBase = 394;
 
 constexpr uint32_t kPhaseOne = 1u << 21;
 constexpr int kLineBuffer = 512;
@@ -73,7 +75,7 @@ public:
 
 	unsigned int numStripes() const { return widthMcus_ * heightMcus_; }
 	void stripe(int i, int j, uint32_t *m) const;
-	void cfgWords(bool denoise, uint32_t *w) const;
+	void cfgWords(bool denoise, bool sharpen, uint32_t *w) const;
 
 	int widthMcus_;
 	int heightMcus_;
@@ -288,10 +290,11 @@ void Plane::stripe(int i, int j, uint32_t *m) const
 	m[47] = pair(ay.shp.first, ay.shp.last);
 }
 
-void Plane::cfgWords(bool denoise, uint32_t *w) const
+void Plane::cfgWords(bool denoise, bool sharpen, uint32_t *w) const
 {
 	w[0] = 0x20 | (denoise ? 1 : 0) | (bfCrop_ ? 1u << 1 : 0) |
-	       (asfCrop_ ? 1u << 4 : 0) | (stateCrop_ ? 1u << 10 : 0);
+	       (sharpen && luma_ ? 1u << 3 : 0) | (asfCrop_ ? 1u << 4 : 0) |
+	       (stateCrop_ ? 1u << 10 : 0);
 	w[1] = 1u << 12 | 1u << 8 | 1u << 3 | 1u << 2;
 	w[2] = kPhaseOne;
 	w[3] = 0;
@@ -302,7 +305,8 @@ void Plane::cfgWords(bool denoise, uint32_t *w) const
 
 std::vector<uint32_t> cppFrameMessage(unsigned int width, unsigned int height,
 				      unsigned int stride,
-				      const CppDenoiseWords *denoise)
+				      const CppDenoiseWords *denoise,
+				      const CppSharpenWords *sharpen)
 {
 	if (!width || !height || (width | height) & 1 || stride < width)
 		return {};
@@ -331,11 +335,16 @@ std::vector<uint32_t> cppFrameMessage(unsigned int width, unsigned int height,
 			d[20] = 0xffu << 16;
 	}
 
-	/* sharpening config: bit 31 is always set */
-	msg[394] = 0x80000000;
+	/* Bit 31 is set with the sharpening off too */
+	msg[kSharpenBase] = 0x80000000;
+	if (sharpen) {
+		std::copy(sharpen->tables.begin(), sharpen->tables.end(), &msg[kSharpenTables]);
+		std::copy(sharpen->settings.begin(), sharpen->settings.end(), &msg[kSharpenBase]);
+	}
 
 	for (unsigned int p = 0; p < 2; p++)
-		planes[p].cfgWords(denoise != nullptr, &msg[kPlaneBase + 5 * p]);
+		planes[p].cfgWords(denoise != nullptr, sharpen != nullptr,
+				   &msg[kPlaneBase + 5 * p]);
 
 	unsigned int k = kStripeBase;
 	for (const Plane &plane : planes) {

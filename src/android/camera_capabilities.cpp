@@ -1359,6 +1359,12 @@ int CameraCapabilities::initializeStaticMetadata()
 			100, std::lround(gainInfo->second.min().get<float>() * 100.0f));
 		sensitivityRange[1] = std::lround(gainInfo->second.max().get<float>() * 100.0f);
 	}
+	const int32_t maxAnalogSensitivity = sensitivityRange[1];
+	/* The highest gains go on after the sensor, where there is one for them */
+	const auto &digitalInfo = controlsInfo.find(&controls::DigitalGain);
+	if (digitalInfo != controlsInfo.end())
+		sensitivityRange[1] = std::lround(sensitivityRange[1] *
+						  digitalInfo->second.max().get<float>());
 	staticMetadata_->addEntry(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE,
 				  sensitivityRange);
 
@@ -1567,7 +1573,7 @@ int CameraCapabilities::initializeStaticMetadata()
 		}
 
 		staticMetadata_->addEntry(ANDROID_SENSOR_MAX_ANALOG_SENSITIVITY,
-					  sensitivityRange[1]);
+					  maxAnalogSensitivity);
 		availableCharacteristicsKeys_.insert(ANDROID_SENSOR_MAX_ANALOG_SENSITIVITY);
 
 		availableResultKeys_.insert(ANDROID_SENSOR_NEUTRAL_COLOR_POINT);
@@ -1683,6 +1689,19 @@ int CameraCapabilities::initializeStaticMetadata()
 		}
 		staticMetadata_->addEntry(ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
 					  data);
+	}
+
+	/* Sharpening modes. */
+	if (controlsInfo.count(&controls::Sharpness)) {
+		const std::vector<uint8_t> modes = {
+			ANDROID_EDGE_MODE_OFF,
+			ANDROID_EDGE_MODE_FAST,
+			ANDROID_EDGE_MODE_HIGH_QUALITY,
+		};
+		staticMetadata_->addEntry(ANDROID_EDGE_AVAILABLE_EDGE_MODES, modes);
+		availableCharacteristicsKeys_.insert(ANDROID_EDGE_AVAILABLE_EDGE_MODES);
+		availableRequestKeys_.insert(ANDROID_EDGE_MODE);
+		availableResultKeys_.insert(ANDROID_EDGE_MODE);
 	}
 
 	/* Distortion correction is not implemented. */
@@ -2122,6 +2141,11 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplatePreview() con
 		requestTemplate->addEntry(ANDROID_COLOR_CORRECTION_MODE, colourMode);
 	}
 
+	if (availableRequestKeys_.count(ANDROID_EDGE_MODE)) {
+		uint8_t edgeMode = ANDROID_EDGE_MODE_FAST;
+		requestTemplate->addEntry(ANDROID_EDGE_MODE, edgeMode);
+	}
+
 	if (availableRequestKeys_.count(ANDROID_TONEMAP_MODE)) {
 		uint8_t tonemapMode = ANDROID_TONEMAP_MODE_FAST;
 		requestTemplate->addEntry(ANDROID_TONEMAP_MODE, tonemapMode);
@@ -2183,6 +2207,11 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateStill() const
 		    ANDROID_NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
 		uint8_t noiseReduction = ANDROID_NOISE_REDUCTION_MODE_HIGH_QUALITY;
 		stillTemplate->updateEntry(ANDROID_NOISE_REDUCTION_MODE, noiseReduction);
+	}
+
+	if (availableRequestKeys_.count(ANDROID_EDGE_MODE)) {
+		uint8_t edgeMode = ANDROID_EDGE_MODE_HIGH_QUALITY;
+		stillTemplate->updateEntry(ANDROID_EDGE_MODE, edgeMode);
 	}
 
 	/* Raw frames need the map to be developed */

@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdint.h>
 #include <string>
+#include <vector>
 
 #include <libcamera/base/utils.h>
 
@@ -86,6 +87,9 @@ struct IPAActiveState {
 		bool locked = true;
 	} agcHold;
 
+	/* The light on the scene as last measured, in lux, below 0 when unknown */
+	double lux = -1.0;
+
 	/* The light beside the camera, for the pictures of a dark scene */
 	struct Flash {
 		/* The colour of white under a light, times its brightness */
@@ -115,6 +119,12 @@ struct IPAActiveState {
 		White ambient;
 		White lit;
 		double ratio = 1.0;
+
+		/*
+		 * The luminance of each region of a picture, by the last
+		 * measures and for a second of exposure at a gain of 1.
+		 */
+		std::vector<double> picture;
 	} flash;
 };
 
@@ -140,11 +150,17 @@ struct IPAFrameContext : public FrameContext {
 	/* Automatic exposure locked, not values of the application */
 	bool locked;
 
+	/* What a gain set by hand asks beyond the highest of the sensor */
+	double beyond;
+
 	/* Gain applied after the sensor, through the white balance gains */
 	double digitalGain;
 
 	awb::FrameContext awb;
 	ccm::FrameContext ccm;
+
+	/* What its tone curve makes of the noise in the darks */
+	double contrast = 1.0;
 
 	struct {
 		int32_t position;

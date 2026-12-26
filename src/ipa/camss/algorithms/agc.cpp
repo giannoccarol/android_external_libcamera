@@ -72,6 +72,13 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 	if (ret)
 		return ret;
 
+	ret = metering_.init(tuningData["metering"]);
+	if (ret)
+		return ret;
+
+	const auto target = tuningData["relativeLuminanceTarget"].get<Pwl>();
+	yTarget_ = target && !target->empty() ? target->eval(target->domain().start) : 0.16;
+
 	return agc_.init(tuningData, context.camHelper.get(), {
 		.sensorInfo = context.sensorInfo,
 		.sensorControls = context.sensorControls,
@@ -156,7 +163,9 @@ void Agc::avoidFlicker(const agc::Session &session, agc::ActiveState &state) con
 	if (time < flickerPeriod_)
 		return;
 
-	const unsigned int periods = static_cast<unsigned int>(time / flickerPeriod_);
+	/* A limit of whole periods comes here less than a line short of them */
+	const unsigned int periods = static_cast<unsigned int>(
+		(time + session.lineDuration) / flickerPeriod_);
 	const uint32_t lines = std::max<uint32_t>(1, std::lround(
 		periods * flickerPeriod_ / session.lineDuration));
 	if (lines >= state.automatic.exposure)
@@ -196,6 +205,14 @@ void Agc::queueRequest(IPAContext &context, const uint32_t frame,
 
 	agc_.queueRequest(context.configuration.agc, context.activeState.agc,
 			  frameContext.agc, controls);
+
+	/* A gain set by hand goes on where that of the sensor ends */
+	const double most = context.configuration.agc.maxAnalogueGain;
+	frameContext.beyond = 1.0;
+	if (!frameContext.agc.autoGainEnabled && frameContext.agc.gain > most) {
+		frameContext.beyond = frameContext.agc.gain / most;
+		frameContext.agc.gain = most;
+	}
 
 	/* Manual without values is a lock, until the application gives some */
 	auto &hold = context.activeState.agcHold;
@@ -319,6 +336,7 @@ void Agc::queueFlash(IPAContext &context, const uint32_t frame,
 		precapture_.state = precapture_.Metering;
 		pictureExposure_.reset();
 		flash.lit.valid = false;
+		flash.picture.clear();
 		setMetering(context, std::min(ambientExposure(context) / 2,
 					      flash_.unmeasured * flash_.ratio));
 		break;
@@ -426,15 +444,18 @@ void Agc::meterFlash(IPAContext &context, const uint32_t frame,
 
 	/* A second of exposure, with as many times the light a picture has */
 	const double seconds = total.get<std::ratio<1>>();
+	std::vector<double> &pictures = context.activeState.flash.picture;
 	std::vector<double> bright;
 	double needed = 0.0;
+	pictures.clear();
 	for (size_t i = 0; i < lit.size(); i++) {
-		if (!weights[i])
-			continue;
-
 		const double ambient = i < ambient_.size() ? ambient_[i] : 0.0;
 		const double picture =
 			ambient + std::max(lit[i] / seconds - ambient, 0.0) * flash_.ratio;
+		pictures.push_back(picture);
+		if (!weights[i])
+			continue;
+
 		needed += picture * weights[i];
 		bright.push_back(picture);
 	}
@@ -524,6 +545,24 @@ private:
 	RGB<double> means_;
 };
 
+/* A scene that takes this gain to get to its target */
+class SceneTraits final : public AgcMeanLuminance::Traits
+{
+public:
+	SceneTraits(double target, double gain)
+		: slope_(target / gain)
+	{
+	}
+
+	double estimateLuminance(double gain) const override
+	{
+		return slope_ * gain;
+	}
+
+private:
+	double slope_;
+};
+
 } /* namespace */
 
 /*
@@ -541,6 +580,37 @@ RGB<double> Agc::meter(const IPAContext &context, const Vfe46Stats &stats) const
 		return all.rgb;
 
 	return window.rgb * kWindowWeight + all.rgb * (1.0 - kWindowWeight);
+}
+
+/*
+ * How many times the exposure of this frame the scene takes. The picture is what
+ * a zoom leaves of the frame, with more weight on the part of it that the user
+ * is interested in.
+ */
+double Agc::sceneGain(IPAContext &context, const IPAFrameContext &frameContext,
+		      const Vfe46Stats &stats) const
+{
+	const RGB<double> &wb = frameContext.awb.gains;
+	const double part = window_.isNull() ? 0.0 : metering_.windowWeight();
+	std::vector<double> levels(Metering::kBins, 0.0);
+
+	if (!bgCovers(context, crop_) || !bhistLevels(stats, wb, 1.0 - part, levels))
+		bgLevels(context, stats, wb, crop_, 1.0 - part, levels);
+	if (part)
+		bgLevels(context, stats, wb, window_, part, levels);
+
+	const auto &automatic = context.activeState.agc.automatic;
+	const Metering::Scene scene = Metering::measure(levels);
+	const utils::Duration exposure = frameContext.sensor.exposure *
+					 context.configuration.agc.lineDuration *
+					 frameContext.sensor.gain;
+	const double target = metering_.target(
+		scene, exposure,
+		std::max(automatic.digitalGain * automatic.quantizationGain, 1.0));
+
+	context.activeState.lux = metering_.illuminance(scene, exposure);
+
+	return target / std::max(scene.mean, 0.1);
 }
 
 void Agc::process(IPAContext &context, const uint32_t frame,
@@ -578,7 +648,15 @@ void Agc::process(IPAContext &context, const uint32_t frame,
 			bins[0] = 1;
 		}
 		Histogram yHist(bins);
-		AgcTraits traits(means);
+		const AgcTraits meanTraits(means);
+		const SceneTraits sceneTraits(
+			yTarget_, metering_.enabled()
+					  ? sceneGain(context, frameContext, *stats)
+					  : 1.0);
+		const AgcMeanLuminance::Traits &traits =
+			metering_.enabled()
+				? static_cast<const AgcMeanLuminance::Traits &>(sceneTraits)
+				: meanTraits;
 
 		/*
 		 * ProcessParams holds references, some to temporaries: build

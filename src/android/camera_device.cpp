@@ -1306,6 +1306,12 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 		controls.set(controls::draft::StillCapture,
 			     entry.data.u8[0] == ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE);
 
+	if (supported.count(controls::draft::VideoCapture.id()) &&
+	    settings.getEntry(ANDROID_CONTROL_CAPTURE_INTENT, &entry))
+		controls.set(controls::draft::VideoCapture,
+			     entry.data.u8[0] == ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD ||
+			     entry.data.u8[0] == ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT);
+
 	if (supported.count(controls::draft::AeFlashMode.id())) {
 		int32_t mode = controls::draft::AeFlashModeOff;
 		if (controlMode_ != ANDROID_CONTROL_MODE_OFF) {
@@ -1358,6 +1364,11 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 		controls.set(controls::draft::NoiseReductionMode,
 			     std::min<int32_t>(entry.data.u8[0],
 					       controls::draft::NoiseReductionModeHighQuality));
+
+	if (supported.count(controls::Sharpness.id()) &&
+	    settings.getEntry(ANDROID_EDGE_MODE, &entry))
+		controls.set(controls::Sharpness,
+			     entry.data.u8[0] == ANDROID_EDGE_MODE_OFF ? 0.0f : 1.0f);
 
 	if (supported.count(controls::LensShadingCorrectionEnable.id()) &&
 	    settings.getEntry(ANDROID_SHADING_MODE, &entry))
@@ -2385,6 +2396,9 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 		value = ANDROID_NOISE_REDUCTION_MODE_OFF;
 		resultMetadata->addEntry(ANDROID_NOISE_REDUCTION_MODE, value);
 	}
+
+	if (supported.count(controls::Sharpness.id()))
+		echo(ANDROID_EDGE_MODE, ANDROID_EDGE_MODE_FAST);
 
 	value = ANDROID_DISTORTION_CORRECTION_MODE_OFF;
 	resultMetadata->addEntry(ANDROID_DISTORTION_CORRECTION_MODE, value);

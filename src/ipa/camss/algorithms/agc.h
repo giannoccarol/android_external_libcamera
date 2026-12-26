@@ -11,6 +11,7 @@
 #include <libipa/agc.h>
 
 #include "algorithm.h"
+#include "metering.h"
 
 namespace libcamera {
 
@@ -37,6 +38,8 @@ private:
 	void seed(const agc::Session &session, agc::ActiveState &state,
 		  utils::Duration frameDuration) const;
 	RGB<double> meter(const IPAContext &context, const Vfe46Stats &stats) const;
+	double sceneGain(IPAContext &context, const IPAFrameContext &frameContext,
+			 const Vfe46Stats &stats) const;
 
 	int initFlash(IPAContext &context, const ValueNode &tuningData);
 	void queueFlash(IPAContext &context, const uint32_t frame,
@@ -54,6 +57,9 @@ private:
 		     utils::Duration longest, uint32_t *lines, double *gain) const;
 
 	AgcAlgorithm agc_;
+	/* How to expose a scene (tuning), and the target of the mean without it */
+	Metering metering_;
+	double yTarget_ = 0.0;
 	/*
 	 * Total exposure (time times all gains) auto exposure last settled on.
 	 * The algorithm lives as long as the camera is registered, so it
