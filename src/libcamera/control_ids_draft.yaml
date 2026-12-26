@@ -412,4 +412,12 @@ controls:
         value of the control.
       size: [n]
 
+  - VideoCapture:
+      type: bool
+      direction: in
+      description: |
+        Whether the request takes a frame of a video, or of the viewfinder of
+        one. The processing doesn't change along it with what is in the scene,
+        as it may from a picture to the next one.
+
 ...

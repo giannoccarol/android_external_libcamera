@@ -1381,6 +1381,7 @@ void CamssCameraData::updateControls(const ControlInfoMap &ipaControls)
 				    whole, whole);
 	}
 	controls[&controls::draft::StillCapture] = ControlInfo(false, true, false);
+	controls[&controls::draft::VideoCapture] = ControlInfo(false, true, false);
 	if (!light_.exists()) {
 		controls.erase(&controls::draft::AeFlashMode);
 		controls.erase(&controls::draft::FlashMode);

@@ -1306,6 +1306,12 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 		controls.set(controls::draft::StillCapture,
 			     entry.data.u8[0] == ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE);
 
+	if (supported.count(controls::draft::VideoCapture.id()) &&
+	    settings.getEntry(ANDROID_CONTROL_CAPTURE_INTENT, &entry))
+		controls.set(controls::draft::VideoCapture,
+			     entry.data.u8[0] == ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD ||
+			     entry.data.u8[0] == ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT);
+
 	if (supported.count(controls::draft::AeFlashMode.id())) {
 		int32_t mode = controls::draft::AeFlashModeOff;
 		if (controlMode_ != ANDROID_CONTROL_MODE_OFF) {
