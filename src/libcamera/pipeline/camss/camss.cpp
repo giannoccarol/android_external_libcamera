@@ -1180,8 +1180,12 @@ int CamssCameraData::configurePath(CamssPath &path, const StreamConfiguration &c
 		return -EINVAL;
 	}
 
-	Rectangle outputCrop{ static_cast<int>((scaledPicture - output.width) / 2),
-			      static_cast<int>((scaled.height - output.height) / 2),
+	/*
+	 * Even, as in zoomPath(): the chroma has half the columns and lines, and
+	 * the driver refuses the zoom of every frame otherwise.
+	 */
+	Rectangle outputCrop{ static_cast<int>((scaledPicture - output.width) / 2) & ~1,
+			      static_cast<int>((scaled.height - output.height) / 2) & ~1,
 			      output };
 	Rectangle cropRect = outputCrop;
 	ret = path.subdev->setSelection(kSourcePad, V4L2_SEL_TGT_CROP, &cropRect);
