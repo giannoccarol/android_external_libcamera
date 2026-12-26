@@ -239,6 +239,12 @@ struct CamssPath {
 	SharedFD scratchFd;
 	void *scratch = nullptr;
 	size_t scratchSize = 0;
+
+	/* The lines before the chroma, with those added for a video encoder */
+	unsigned int lumaLines() const
+	{
+		return config.lumaLines ? config.lumaLines : config.size.height;
+	}
 };
 
 /* Stock wavelet noise reduction words per gain, from the chromatix */
@@ -1548,7 +1554,7 @@ int CamssCameraData::runCpp(CamssPath &path, FrameBuffer *in, const SharedFD &ou
 	}
 
 	std::vector<uint32_t> msg = camss::cppFrameMessage(cfg.size.width, cfg.size.height,
-							   cfg.stride,
+							   cfg.stride, path.lumaLines(),
 							   denoise ? &*denoise : nullptr,
 							   sharpen ? &*sharpen : nullptr);
 	if (msg.empty())
@@ -1620,10 +1626,10 @@ int CamssCameraData::filterImage(CamssPath &path, FrameBuffer *in, FrameBuffer *
 	const uint8_t *in0 = static_cast<const uint8_t *>(path.scratch) +
 			     enlarge.y * stride + enlarge.x;
 	const uint8_t *in1 = static_cast<const uint8_t *>(path.scratch) +
-			     (size.height + enlarge.y / 2) * stride + enlarge.x;
+			     (path.lumaLines() + enlarge.y / 2) * stride + enlarge.x;
 	uint8_t *out0 = mapped.planes()[0].data();
 	uint8_t *out1 = mapped.planes().size() > 1 ? mapped.planes()[1].data()
-						   : out0 + size.height * stride;
+						   : out0 + path.lumaLines() * stride;
 
 	DmaSyncer syncIn(path.scratchFd, DmaSyncer::SyncType::Read);
 	DmaSyncer syncOut(plane.fd, DmaSyncer::SyncType::Write);
