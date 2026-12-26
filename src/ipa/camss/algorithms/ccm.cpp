@@ -2,15 +2,20 @@
 /*
  * Qualcomm VFE 4.6 colour correction
  *
- * The matrix follows the colour temperature found by the white balance,
- * interpolated between the calibrated illuminants.
+ * The matrix follows the white found by the white balance, between those of the
+ * lights the module was measured under when the tuning data tells how to choose
+ * (colour_matrices.cpp), or else by its colour temperature. The colours are let
+ * go a little when they would be noise for the most part.
  */
 
 #include "ccm.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include <libcamera/base/log.h>
+
+#include <libcamera/control_ids.h>
 
 namespace libcamera {
 
@@ -23,10 +28,17 @@ LOG_DEFINE_CATEGORY(CamssCcm)
  * in the hardware order G, B, R for both the inputs and the outputs.
  */
 static constexpr uint32_t kCcmCoeff = 0x69c;
-static constexpr unsigned int kCcmWords = 13;
+
+/* Share of the matrix of each new frame, once the first ones are past */
+static constexpr double kSpeed = 0.1;
+static constexpr unsigned int kStartFrames = 10;
 
 int Ccm::init(IPAContext &context, const ValueNode &tuningData)
 {
+	int ret = matrices_.init(tuningData);
+	if (ret)
+		return ret;
+
 	return ccmAlgo_.init(tuningData, context.ctrlMap);
 }
 
@@ -35,6 +47,8 @@ int Ccm::configure(IPAContext &context,
 {
 	lastCt_ = context.activeState.awb.automatic.colourTemperature;
 	held_ = false;
+	video_ = false;
+	written_.reset();
 	return ccmAlgo_.configure(context.activeState.ccm, lastCt_);
 }
 
@@ -42,6 +56,8 @@ void Ccm::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
 		       IPAFrameContext &frameContext, const ControlList &controls)
 {
 	auto &state = context.activeState.ccm;
+
+	video_ = controls.get(controls::draft::VideoCapture).value_or(video_);
 
 	if (frameContext.awb.autoEnabled) {
 		held_ = false;
@@ -61,7 +77,7 @@ void Ccm::setParameters(Vfe46Params *params, const IPAFrameContext &frameContext
 	/* libcamera order R, G, B -> hardware order G, B, R */
 	static constexpr unsigned int hw[3] = { 1, 2, 0 };
 	const Matrix<float, 3, 3> &ccm = frameContext.ccm.ccm;
-	uint32_t words[kCcmWords] = {};
+	Words words = {};
 
 	for (unsigned int i = 0; i < 3; i++)
 		for (unsigned int j = 0; j < 3; j++) {
@@ -70,13 +86,55 @@ void Ccm::setParameters(Vfe46Params *params, const IPAFrameContext &frameContext
 			words[i * 3 + j] = static_cast<uint32_t>(v) & 0xfff;
 		}
 
+	if (words == written_)
+		return;
+
 	params->write(kCcmCoeff, words);
+	written_ = words;
+}
+
+/* The matrix for the white of the frame, reached a step at a time */
+void Ccm::follow(IPAContext &context, const uint32_t frame,
+		 IPAFrameContext &frameContext) const
+{
+	const RGB<double> &gains = frameContext.awb.gains;
+	auto &state = context.activeState.ccm.automatic;
+
+	frameContext.ccm = state;
+	if (std::min({ gains.r(), gains.g(), gains.b() }) <= 0.0)
+		return;
+
+	const double analogue = frameContext.agc.autoGainEnabled
+				? context.activeState.agc.automatic.gain
+				: frameContext.agc.gain;
+	/* Awb, which comes before, has set the digital gain by now */
+	const double colourless = matrices_.desaturation(
+		video_, analogue, std::max(frameContext.digitalGain, 1.0),
+		context.activeState.lux);
+	const ColourMatrices::Values target = ColourMatrices::desaturate(
+		matrices_.matrix(gains.g() / gains.r(), gains.g() / gains.b()), colourless);
+
+	/* A picture with the light has colours of its own, for the one frame */
+	const double speed = frameContext.flash.level || frame < kStartFrames ? 1.0 : kSpeed;
+	for (unsigned int i = 0; i < 3; i++)
+		for (unsigned int j = 0; j < 3; j++)
+			frameContext.ccm.ccm[i][j] +=
+				(target[i][j] - frameContext.ccm.ccm[i][j]) * speed;
+
+	if (!frameContext.flash.level)
+		state = frameContext.ccm;
 }
 
 void Ccm::prepare(IPAContext &context, const uint32_t frame,
 		  IPAFrameContext &frameContext, Vfe46Params *params)
 {
 	if (!frameContext.awb.autoEnabled) {
+		setParameters(params, frameContext);
+		return;
+	}
+
+	if (matrices_.enabled()) {
+		follow(context, frame, frameContext);
 		setParameters(params, frameContext);
 		return;
 	}

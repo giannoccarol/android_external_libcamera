@@ -5,10 +5,14 @@
 
 #pragma once
 
+#include <array>
+#include <optional>
+
 #include <libipa/ccm.h>
 #include <libipa/fixedpoint.h>
 
 #include "algorithm.h"
+#include "colour_matrices.h"
 
 namespace libcamera {
 
@@ -32,13 +36,22 @@ public:
 		     ControlList &metadata) override;
 
 private:
+	/* 9 coefficients, then the offsets */
+	using Words = std::array<uint32_t, 13>;
+
 	void setParameters(Vfe46Params *params, const IPAFrameContext &frameContext);
+	void follow(IPAContext &context, const uint32_t frame,
+		    IPAFrameContext &frameContext) const;
 
 	/* 12-bit signed Q7 coefficients */
 	CcmAlgorithm<Q<5, 7>> ccmAlgo_;
 	unsigned int lastCt_ = 0;
 	/* Automatic white balance is off since an earlier request */
 	bool held_ = false;
+
+	ColourMatrices matrices_;
+	bool video_ = false;
+	std::optional<Words> written_;
 };
 
 } /* namespace ipa::camss::algorithms */
