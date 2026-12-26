@@ -197,6 +197,14 @@ void Agc::queueRequest(IPAContext &context, const uint32_t frame,
 	agc_.queueRequest(context.configuration.agc, context.activeState.agc,
 			  frameContext.agc, controls);
 
+	/* A gain set by hand goes on where that of the sensor ends */
+	const double most = context.configuration.agc.maxAnalogueGain;
+	frameContext.beyond = 1.0;
+	if (!frameContext.agc.autoGainEnabled && frameContext.agc.gain > most) {
+		frameContext.beyond = frameContext.agc.gain / most;
+		frameContext.agc.gain = most;
+	}
+
 	/* Manual without values is a lock, until the application gives some */
 	auto &hold = context.activeState.agcHold;
 	if (frameContext.agc.autoExposureEnabled || frameContext.agc.autoGainEnabled)

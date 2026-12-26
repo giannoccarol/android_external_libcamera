@@ -88,6 +88,10 @@ uint32_t q7(double v, unsigned int bits)
 int Awb::init(IPAContext &context, const ValueNode &tuningData)
 {
 	maxDigitalGain_ = tuningData["maxDigitalGain"].get<double>().value_or(1.0);
+	/* An application may ask for it as part of the gain, see Agc::queueRequest() */
+	if (maxDigitalGain_ > 1.0)
+		context.ctrlMap[&controls::DigitalGain] =
+			ControlInfo(1.0f, static_cast<float>(maxDigitalGain_), 1.0f);
 
 	int ret = parseWhites(tuningData);
 	if (ret)
@@ -333,6 +337,8 @@ void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 			       1.0, maxDigitalGain_);
 	else if (frameContext.locked)
 		d = std::clamp(context.activeState.agcHold.digital, 1.0, maxDigitalGain_);
+	else
+		d = std::clamp(frameContext.beyond, 1.0, maxDigitalGain_);
 
 	frameContext.digitalGain = d;
 	d *= frameContext.awb.gains.g();

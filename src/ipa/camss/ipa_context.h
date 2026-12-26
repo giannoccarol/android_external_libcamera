@@ -138,6 +138,9 @@ struct IPAFrameContext : public FrameContext {
 	/* Automatic exposure locked, not values of the application */
 	bool locked;
 
+	/* What a gain set by hand asks beyond the highest of the sensor */
+	double beyond;
+
 	/* Gain applied after the sensor, through the white balance gains */
 	double digitalGain;
 

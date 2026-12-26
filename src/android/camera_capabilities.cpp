@@ -1359,6 +1359,12 @@ int CameraCapabilities::initializeStaticMetadata()
 			100, std::lround(gainInfo->second.min().get<float>() * 100.0f));
 		sensitivityRange[1] = std::lround(gainInfo->second.max().get<float>() * 100.0f);
 	}
+	const int32_t maxAnalogSensitivity = sensitivityRange[1];
+	/* The highest gains go on after the sensor, where there is one for them */
+	const auto &digitalInfo = controlsInfo.find(&controls::DigitalGain);
+	if (digitalInfo != controlsInfo.end())
+		sensitivityRange[1] = std::lround(sensitivityRange[1] *
+						  digitalInfo->second.max().get<float>());
 	staticMetadata_->addEntry(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE,
 				  sensitivityRange);
 
@@ -1567,7 +1573,7 @@ int CameraCapabilities::initializeStaticMetadata()
 		}
 
 		staticMetadata_->addEntry(ANDROID_SENSOR_MAX_ANALOG_SENSITIVITY,
-					  sensitivityRange[1]);
+					  maxAnalogSensitivity);
 		availableCharacteristicsKeys_.insert(ANDROID_SENSOR_MAX_ANALOG_SENSITIVITY);
 
 		availableResultKeys_.insert(ANDROID_SENSOR_NEUTRAL_COLOR_POINT);
