@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <span>
 #include <vector>
 
 #include <libipa/colours.h>
@@ -42,6 +43,28 @@ std::vector<double> bgLuminance(const IPAContext &context, const Vfe46Stats &sta
  */
 std::vector<double> bgWeights(const IPAContext &context, const Rectangle &crop,
 			      const Rectangle &window, double windowWeight);
+
+/* The mean of each region of a crop with these white balance gains, 1.0 when full */
+struct BgRegions {
+	int columns, rows;
+	std::vector<RGB<double>> means;
+};
+BgRegions bgRegions(const IPAContext &context, const Vfe46Stats &stats,
+		    const RGB<double> &gains, const Rectangle &crop);
+
+/* Whether a window, or a crop, has all the regions in it */
+bool bgCovers(const IPAContext &context, const Rectangle &window);
+
+/*
+ * Add to a histogram, which goes from 0 to full, the levels of R, G and B with
+ * these white balance gains: those of the regions in a window, or those of all
+ * the pixels. They count as much as the weight altogether.
+ */
+void bgLevels(const IPAContext &context, const Vfe46Stats &stats,
+	      const RGB<double> &gains, const Rectangle &window, double weight,
+	      std::span<double> histogram);
+bool bhistLevels(const Vfe46Stats &stats, const RGB<double> &gains, double weight,
+		 std::span<double> histogram);
 
 } /* namespace ipa::camss::algorithms */
 

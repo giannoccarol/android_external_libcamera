@@ -84,6 +84,9 @@ struct IPAActiveState {
 		bool locked = true;
 	} agcHold;
 
+	/* The light on the scene as last measured, in lux, below 0 when unknown */
+	double lux = -1.0;
+
 	/* The light beside the camera, for the pictures of a dark scene */
 	struct Flash {
 		/* The colour of white under a light, times its brightness */

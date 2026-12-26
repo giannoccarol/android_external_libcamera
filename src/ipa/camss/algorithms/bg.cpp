@@ -6,6 +6,7 @@
 #include "bg.h"
 
 #include <algorithm>
+#include <array>
 
 #include "libipa/colours.h"
 
@@ -152,6 +153,101 @@ std::vector<double> bgWeights(const IPAContext &context, const Rectangle &crop,
 	}
 
 	return weights;
+}
+
+BgRegions bgRegions(const IPAContext &context, const Vfe46Stats &stats,
+		    const RGB<double> &gains, const Rectangle &crop)
+{
+	std::span<const Vfe46BgRegion> bg = stats.get<Vfe46BgRegion>(CAMSS_VFE46_STATS_BG);
+	const int columns = context.configuration.bg.hNum;
+	const Range range = bgRange(context, crop);
+	BgRegions regions{ range.right - range.left + 1, range.bottom - range.top + 1, {} };
+
+	if (bg.size() < static_cast<size_t>(columns) * context.configuration.bg.vNum)
+		return regions;
+
+	for (int row = range.top; row <= range.bottom; row++) {
+		for (int column = range.left; column <= range.right; column++) {
+			const Vfe46BgRegion &reg = bg[row * columns + column];
+			auto mean = [](uint32_t sum, uint32_t count) {
+				return count ? sum / (count * kBgMaxValue) : 0.0;
+			};
+
+			regions.means.push_back(
+				RGB<double>({ mean(reg.rSum, reg.rCount),
+					      (mean(reg.grSum, reg.grCount) +
+					       mean(reg.gbSum, reg.gbCount)) / 2,
+					      mean(reg.bSum, reg.bCount) }) * gains);
+		}
+	}
+
+	return regions;
+}
+
+bool bgCovers(const IPAContext &context, const Rectangle &window)
+{
+	return bgRange(context, window).regions() ==
+	       bgRange(context, {}).regions();
+}
+
+void bgLevels(const IPAContext &context, const Vfe46Stats &stats,
+	      const RGB<double> &gains, const Rectangle &window, double weight,
+	      std::span<double> histogram)
+{
+	std::span<const Vfe46BgRegion> bg = stats.get<Vfe46BgRegion>(CAMSS_VFE46_STATS_BG);
+	const int columns = context.configuration.bg.hNum;
+	const size_t num = std::min<size_t>(columns * context.configuration.bg.vNum,
+					    bg.size());
+	const Range range = bgRange(context, window);
+	const double share = weight / (range.regions() * 3);
+	const int last = histogram.size() - 1;
+
+	auto add = [&](double level) {
+		histogram[std::clamp<int>(level * last + 0.5, 0, last)] += share;
+	};
+
+	for (size_t i = 0; i < num; i++) {
+		const Vfe46BgRegion &reg = bg[i];
+
+		if (!range.contains(i % columns, i / columns) ||
+		    !reg.rCount || !reg.bCount || !reg.grCount || !reg.gbCount)
+			continue;
+
+		add(reg.rSum / (reg.rCount * kBgMaxValue) * gains.r());
+		add((reg.grSum / (reg.grCount * kBgMaxValue) +
+		     reg.gbSum / (reg.gbCount * kBgMaxValue)) / 2 * gains.g());
+		add(reg.bSum / (reg.bCount * kBgMaxValue) * gains.b());
+	}
+}
+
+bool bhistLevels(const Vfe46Stats &stats, const RGB<double> &gains, double weight,
+		 std::span<double> histogram)
+{
+	std::span<const uint32_t> bh = stats.get<uint32_t>(CAMSS_VFE46_STATS_BHIST);
+	if (bh.size() < kVfe46BhistBins * 4)
+		return false;
+
+	/* R, B, Gr and Gb: the two greens count as one */
+	const std::array<double, 4> gain = { gains.r(), gains.b(), gains.g(), gains.g() };
+	std::array<double, 4> total = {};
+	for (unsigned int i = 0; i < kVfe46BhistBins; i++) {
+		for (unsigned int c = 0; c < 4; c++)
+			total[c] += bh[i * 4 + c];
+	}
+	if (std::any_of(total.begin(), total.end(), [](double t) { return !t; }))
+		return false;
+
+	const int last = histogram.size() - 1;
+	for (unsigned int c = 0; c < 4; c++) {
+		const double share = weight / (c < 2 ? 3 : 6) / total[c];
+		const double scale = gain[c] * last / (kVfe46BhistBins - 1);
+
+		for (unsigned int i = 0; i < kVfe46BhistBins; i++)
+			histogram[std::min<int>(i * scale + 0.5, last)] +=
+				bh[i * 4 + c] * share;
+	}
+
+	return true;
 }
 
 } /* namespace ipa::camss::algorithms */
