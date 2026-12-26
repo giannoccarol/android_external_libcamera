@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdint.h>
 #include <string>
+#include <vector>
 
 #include <libcamera/base/utils.h>
 
@@ -116,6 +117,12 @@ struct IPAActiveState {
 		White ambient;
 		White lit;
 		double ratio = 1.0;
+
+		/*
+		 * The luminance of each region of a picture, by the last
+		 * measures and for a second of exposure at a gain of 1.
+		 */
+		std::vector<double> picture;
 	} flash;
 };
 
@@ -149,6 +156,9 @@ struct IPAFrameContext : public FrameContext {
 
 	awb::FrameContext awb;
 	ccm::FrameContext ccm;
+
+	/* What its tone curve makes of the noise in the darks */
+	double contrast = 1.0;
 
 	struct {
 		int32_t position;

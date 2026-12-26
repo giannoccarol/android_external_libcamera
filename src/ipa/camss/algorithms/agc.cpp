@@ -336,6 +336,7 @@ void Agc::queueFlash(IPAContext &context, const uint32_t frame,
 		precapture_.state = precapture_.Metering;
 		pictureExposure_.reset();
 		flash.lit.valid = false;
+		flash.picture.clear();
 		setMetering(context, std::min(ambientExposure(context) / 2,
 					      flash_.unmeasured * flash_.ratio));
 		break;
@@ -443,15 +444,18 @@ void Agc::meterFlash(IPAContext &context, const uint32_t frame,
 
 	/* A second of exposure, with as many times the light a picture has */
 	const double seconds = total.get<std::ratio<1>>();
+	std::vector<double> &pictures = context.activeState.flash.picture;
 	std::vector<double> bright;
 	double needed = 0.0;
+	pictures.clear();
 	for (size_t i = 0; i < lit.size(); i++) {
-		if (!weights[i])
-			continue;
-
 		const double ambient = i < ambient_.size() ? ambient_[i] : 0.0;
 		const double picture =
 			ambient + std::max(lit[i] / seconds - ambient, 0.0) * flash_.ratio;
+		pictures.push_back(picture);
+		if (!weights[i])
+			continue;
+
 		needed += picture * weights[i];
 		bright.push_back(picture);
 	}

@@ -420,4 +420,12 @@ controls:
         one. The processing doesn't change along it with what is in the scene,
         as it may from a picture to the next one.
 
+  - ShadowContrast:
+      type: float
+      direction: out
+      description: |
+        How much steeper the tone curve of this frame is than the one of the
+        camera where it shows the dark parts of the image: noise shows there as
+        many times more. It is 1.0 with the curve of the camera.
+
 ...
