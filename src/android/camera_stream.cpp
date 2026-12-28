@@ -145,6 +145,8 @@ int CameraStream::configure()
 				  PostProcessor::Status status) {
 				Camera3RequestDescriptor::Status bufferStatus;
 
+				streamBuffer->dstBuffer->flush();
+
 				if (status == PostProcessor::Status::Success)
 					bufferStatus = Camera3RequestDescriptor::Status::Success;
 				else

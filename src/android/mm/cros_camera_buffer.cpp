@@ -37,6 +37,9 @@ public:
 
 	size_t jpegBufferSize(size_t maxJpegBufferSize) const;
 
+	/* Unlocking the buffer does it */
+	void flush() {}
+
 private:
 	void map();
 

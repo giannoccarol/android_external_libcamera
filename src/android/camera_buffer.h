@@ -37,6 +37,8 @@ public:
 	unsigned int size(unsigned int plane) const;
 
 	size_t jpegBufferSize(size_t maxJpegBufferSize) const;
+
+	void flush();
 };
 
 #define PUBLIC_CAMERA_BUFFER_IMPLEMENTATION				\
@@ -82,4 +84,8 @@ unsigned int CameraBuffer::size(unsigned int plane) const		\
 size_t CameraBuffer::jpegBufferSize(size_t maxJpegBufferSize) const	\
 {									\
 	return _d()->jpegBufferSize(maxJpegBufferSize);			\
+}									\
+void CameraBuffer::flush()						\
+{									\
+	_d()->flush();							\
 }
