@@ -7,8 +7,13 @@
 
 #include "../camera_buffer.h"
 
+#include <errno.h>
+#include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#include <linux/dma-buf.h>
 
 #include <ui/GraphicBufferMapper.h>
 
@@ -41,6 +46,8 @@ public:
 
 	size_t jpegBufferSize(size_t maxJpegBufferSize) const;
 
+	void flush();
+
 private:
 	struct PlaneInfo {
 		unsigned int stride;
@@ -49,6 +56,7 @@ private:
 	};
 
 	void map();
+	void sync(uint64_t step);
 
 	buffer_handle_t handle_;
 	int fd_;
@@ -207,6 +215,31 @@ void CameraBuffer::Private::map()
 	}
 
 	mapped_ = true;
+	sync(DMA_BUF_SYNC_START);
+}
+
+/*
+ * Gralloc may give memory that the CPU caches: what was written has to reach
+ * the DRAM before the devices, or anyone who drops the caches to read what a
+ * device wrote, get the buffer. To be called when the writing is over.
+ */
+void CameraBuffer::Private::flush()
+{
+	if (mapped_)
+		sync(DMA_BUF_SYNC_END);
+}
+
+void CameraBuffer::Private::sync(uint64_t step)
+{
+	struct dma_buf_sync sync = { .flags = step | DMA_BUF_SYNC_RW };
+	int ret;
+
+	do {
+		ret = ioctl(fd_, DMA_BUF_IOCTL_SYNC, &sync);
+	} while (ret && (errno == EINTR || errno == EAGAIN));
+
+	if (ret)
+		LOG(HAL, Error) << "Failed to sync a buffer: " << strerror(errno);
 }
 
 PUBLIC_CAMERA_BUFFER_IMPLEMENTATION
