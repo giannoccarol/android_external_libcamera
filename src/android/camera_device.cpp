@@ -13,6 +13,7 @@
 #include <fstream>
 #include <set>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #endif
@@ -1152,9 +1153,23 @@ CameraDevice::createFrameBuffer(const buffer_handle_t camera3buffer,
 		return nullptr;
 	}
 
+	/*
+	 * Gralloc gives a descriptor for each plane, usually of one and the
+	 * same buffer: share it, for those who work on whole buffers.
+	 */
+	auto sameBuffer = [](int a, int b) {
+		struct stat sa, sb;
+		return !fstat(a, &sa) && !fstat(b, &sb) &&
+		       sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+	};
+
 	std::vector<FrameBuffer::Plane> planes(buf.numPlanes());
 	for (size_t i = 0; i < buf.numPlanes(); ++i) {
-		SharedFD fd{ camera3buffer->data[i] };
+		SharedFD fd;
+		if (i && sameBuffer(camera3buffer->data[0], camera3buffer->data[i]))
+			fd = planes[0].fd;
+		else
+			fd = SharedFD{ camera3buffer->data[i] };
 		if (!fd.isValid()) {
 			LOG(HAL, Fatal) << "No valid fd";
 			return nullptr;

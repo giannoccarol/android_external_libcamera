@@ -89,9 +89,12 @@ void PostProcessorYuv::process(Camera3RequestDescriptor::StreamBuffer *streamBuf
 		return;
 	}
 
+	/* The planes are usually in one buffer: go through its caches once. */
 	std::vector<DmaSyncer> syncers;
-	for (const FrameBuffer::Plane &plane : source.planes())
-		syncers.emplace_back(plane.fd, DmaSyncer::SyncType::Read);
+	for (const FrameBuffer::Plane &plane : source.planes()) {
+		if (syncers.empty() || plane.fd != source.planes()[0].fd)
+			syncers.emplace_back(plane.fd, DmaSyncer::SyncType::Read);
+	}
 	const MappedFrameBuffer sourceMapped(&source, MappedFrameBuffer::MapFlag::Read);
 	if (!sourceMapped.isValid()) {
 		LOG(YUV, Error) << "Failed to mmap camera frame buffer";
