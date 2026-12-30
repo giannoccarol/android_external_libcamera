@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -28,7 +29,7 @@
 #include <queue>
 #include <set>
 #include <string>
-#include <tuple>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -146,6 +147,10 @@ constexpr unsigned int kCamssScalerRatioMax = 16;
 constexpr unsigned int kCamssStatsBufferSize = 0x17e000;
 
 /* camss entity pads */
+/* How long to wait for a csiphy in use by its other sensor */
+constexpr unsigned int kCamssRouteTries = 40;
+constexpr std::chrono::milliseconds kCamssRouteWait{ 25 };
+
 constexpr unsigned int kSinkPad = 0;
 constexpr unsigned int kSourcePad = 1;
 
@@ -351,7 +356,7 @@ public:
 	{
 	}
 
-	int init(MediaDevice *media, MediaEntity *sensor, MediaEntity *csiphy);
+	int init(MediaDevice *media, MediaLink *input);
 	int loadIPA();
 
 	unsigned int bayerCode() const;
@@ -370,7 +375,8 @@ public:
 	Size rawSize() const;
 
 	void initRaw(MediaDevice *media);
-	int disableLinks(MediaPad *sink, const MediaLink *keep = nullptr);
+	int disableLinks(MediaPad *pad, const MediaLink *keep = nullptr);
+	int setRoute(bool view, bool raw);
 	int enableRoute(bool view, bool raw);
 	int configureRaw(const StreamConfiguration &cfg,
 			 const V4L2SubdeviceFormat &input);
@@ -550,6 +556,8 @@ private:
 		return static_cast<CamssCameraData *>(camera->_d());
 	}
 
+	static bool isColour(const MediaEntity *sensor);
+
 	int allocateBuffers(Camera *camera);
 	void freeBuffers(Camera *camera);
 
@@ -563,9 +571,10 @@ private:
  * Camera data
  */
 
-int CamssCameraData::init(MediaDevice *media, MediaEntity *sensor,
-			  MediaEntity *csiphy)
+int CamssCameraData::init(MediaDevice *media, MediaLink *input)
 {
+	MediaEntity *sensor = input->source()->entity();
+	MediaEntity *csiphy = input->sink()->entity();
 	const std::string i = std::to_string(csidIndex_);
 	const std::string vfe = "msm_vfe" + std::to_string(vfeIndex_);
 
@@ -620,6 +629,8 @@ int CamssCameraData::init(MediaDevice *media, MediaEntity *sensor,
 					  << " -> " << sink->name();
 		return link;
 	};
+
+	route_.push_back(input);
 
 	const std::pair<const MediaEntity *, const MediaEntity *> hops[] = {
 		{ csiphy_->entity(), csid_->entity() },
@@ -1068,35 +1079,34 @@ void CamssCameraData::initRaw(MediaDevice *media)
 	paths_[kPathRaw].link = raw.link;
 }
 
-/* Disable the links into a pad, whichever camera they are of */
-int CamssCameraData::disableLinks(MediaPad *sink, const MediaLink *keep)
+/*
+ * Disable the links of a pad, whichever camera they are of. The service of the
+ * iris unlock changes the links too: what was read at the start may be old, and
+ * the kernel does nothing for a link that is off already.
+ */
+int CamssCameraData::disableLinks(MediaPad *pad, const MediaLink *keep)
 {
-	for (MediaLink *link : sink->links()) {
-		if (link == keep || !(link->flags() & MEDIA_LNK_FL_ENABLED) ||
-		    (link->flags() & MEDIA_LNK_FL_IMMUTABLE))
+	for (MediaLink *link : pad->links()) {
+		if (link == keep || (link->flags() & MEDIA_LNK_FL_IMMUTABLE))
 			continue;
 
 		int ret = link->setEnabled(false);
-		if (ret) {
-			LOG(Camss, Error) << "Failed to disable "
-					  << link->source()->entity()->name()
-					  << " -> " << link->sink()->entity()->name();
+		if (ret)
 			return ret;
-		}
 	}
 
 	return 0;
 }
 
 /*
- * Enable this camera's csiphy -> csid -> ispif -> pix links, ispif ->
+ * Enable this camera's sensor -> csiphy -> csid -> ispif -> pix links, ispif ->
  * pix_view for a second stream and csid -> ispif -> rdi for the raw frames,
  * and drop any other link into those sink pads. The other camera runs on its
  * own csid, ispif and VFE, so it is not affected. An enabled link needs valid
  * formats on its path even for the PIX line to start, so those of the unused
  * paths are disabled.
  */
-int CamssCameraData::enableRoute(bool view, bool raw)
+int CamssCameraData::setRoute(bool view, bool raw)
 {
 	std::vector<MediaLink *> links = route_;
 	links.push_back(paths_[kPathEnc].link);
@@ -1122,22 +1132,37 @@ int CamssCameraData::enableRoute(bool view, bool raw)
 
 	for (MediaLink *link : links) {
 		int ret = disableLinks(link->sink(), link);
+		/* A csiphy feeds one csid at a time */
+		if (!ret && link->source()->entity() == csiphy_->entity())
+			ret = disableLinks(link->source(), link);
+		if (!ret && !(link->flags() & MEDIA_LNK_FL_IMMUTABLE))
+			ret = link->setEnabled(true);
 		if (ret)
 			return ret;
-
-		if (link->flags() & MEDIA_LNK_FL_ENABLED)
-			continue;
-
-		ret = link->setEnabled(true);
-		if (ret) {
-			LOG(Camss, Error)
-				<< "Failed to enable " << link->source()->entity()->name()
-				<< " -> " << link->sink()->entity()->name();
-			return ret;
-		}
 	}
 
 	return 0;
+}
+
+/*
+ * The csiphy may have a second sensor: the infrared one of the iris unlock,
+ * beside the front camera. The service that runs it stops when a camera opens,
+ * and is done within a few frames.
+ */
+int CamssCameraData::enableRoute(bool view, bool raw)
+{
+	int ret = setRoute(view, raw);
+
+	for (unsigned int i = 0; ret == -EBUSY && i < kCamssRouteTries; i++) {
+		std::this_thread::sleep_for(kCamssRouteWait);
+		ret = setRoute(view, raw);
+	}
+
+	if (ret)
+		LOG(Camss, Error) << "Failed to set the links of "
+				  << sensor_->id() << ": " << strerror(-ret);
+
+	return ret;
 }
 
 /*
@@ -2992,6 +3017,26 @@ int PipelineHandlerCamss::queueRequestDevice(Camera *camera, Request *request)
 	return 0;
 }
 
+/*
+ * A sensor without colours is not a camera to take pictures with: the phones
+ * have one for the iris of the eye, that another service runs.
+ */
+bool PipelineHandlerCamss::isColour(const MediaEntity *sensor)
+{
+	V4L2Subdevice subdev(sensor);
+	if (subdev.open())
+		return false;
+
+	for (const auto &[code, sizes] : subdev.formats(0)) {
+		const BayerFormat &bayer = BayerFormat::fromMbusCode(code);
+		if (!bayer.isValid() || bayer.order != BayerFormat::MONO)
+			return true;
+	}
+
+	LOG(Camss, Info) << "Leaving out " << sensor->name() << ", it is monochrome";
+	return false;
+}
+
 bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
 {
 	DeviceMatch dm("qcom-camss");
@@ -3004,12 +3049,12 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
 	if (!media_)
 		return false;
 
-	/* Sensors and the csiphy each one is wired to, by csiphy index */
-	std::vector<std::tuple<unsigned int, MediaEntity *, MediaEntity *>> sensors;
+	/* The link of each sensor to its csiphy, by csiphy index */
+	std::vector<std::pair<unsigned int, MediaLink *>> sensors;
 	const std::string csiphyPrefix = "msm_csiphy";
 
 	for (MediaEntity *entity : media_->entities()) {
-		if (entity->function() != MEDIA_ENT_F_CAM_SENSOR)
+		if (entity->function() != MEDIA_ENT_F_CAM_SENSOR || !isColour(entity))
 			continue;
 
 		for (const MediaPad *pad : entity->pads()) {
@@ -3024,13 +3069,13 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
 
 				unsigned int index = std::strtoul(name.c_str() + csiphyPrefix.size(),
 								  nullptr, 10);
-				sensors.emplace_back(index, entity, csiphy);
+				sensors.emplace_back(index, link);
 			}
 		}
 	}
 
 	std::sort(sensors.begin(), sensors.end(),
-		  [](const auto &a, const auto &b) { return std::get<0>(a) < std::get<0>(b); });
+		  [](const auto &a, const auto &b) { return a.first < b.first; });
 
 	auto linked = [&](const std::string &source, const std::string &sink) {
 		return media_->getEntityByName(source) && media_->getEntityByName(sink) &&
@@ -3044,7 +3089,9 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
 	std::set<unsigned int> usedCsids;
 	unsigned int registered = 0;
 	for (unsigned int i = 0; i < sensors.size(); i++) {
-		auto [index, sensor, csiphy] = sensors[i];
+		auto [index, input] = sensors[i];
+		const MediaEntity *sensor = input->source()->entity();
+		const MediaEntity *csiphy = input->sink()->entity();
 
 		unsigned int vfe = vfeForCsiphy(index);
 		/* A kernel without a VFE1 ISP runs every sensor on VFE0 */
@@ -3078,7 +3125,7 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
 		usedCsids.insert(*csid);
 
 		auto data = std::make_unique<CamssCameraData>(this, *csid, vfe);
-		if (data->init(media_.get(), sensor, csiphy)) {
+		if (data->init(media_.get(), input)) {
 			LOG(Camss, Error) << "Failed to set up " << sensor->name();
 			continue;
 		}
